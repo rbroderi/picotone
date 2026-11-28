@@ -92,6 +92,18 @@ target\release\picotone encode song.flac song.pico --codebooks 9 --layer-codeboo
 Each `song_qN.pico` plays on its own and is byte for byte what `--codebooks N` with the same stereo layout would
 write (the layout and tags are the main file's).
 
+A base and its layer can be merged into one file of all their codebooks, and one file split into a smaller base
+and the layer that restores the rest. Both work on the codes, with no audio decode or encode, and give byte for
+byte what the matching encode writes:
+
+```powershell
+target\release\picotone merge song.pico song_q16.pico                    # song.pico (q9) + song.picol (to q16) -> q16
+target\release\picotone split-layer song_q16.pico song.pico --codebooks 9  # -> song.pico (q9) + song.picol (to q16)
+```
+
+`merge` takes the layer next to the base (`--layer` names another). A parametric stereo base's layer codes
+mid/side, so its merge is mid/side; `split-layer` refuses parametric files, which hold only the mid's codes.
+
 Encode a seamless loop, so the end joins the start with no click:
 
 ```powershell
