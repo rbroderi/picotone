@@ -370,6 +370,83 @@ pub fn write_dac(info: &DacInfo, table: &HqModel, channels: &[Vec<u16>]) -> Resu
     write_dac_parametric(info, table, channels, &[])
 }
 
+/// Merges an HQ base stream and its enhancement layer into one stream.
+///
+/// `layer` is a `.picol` stream's bytes. The result holds the combined
+/// codebooks: what an encode with that many codebooks and the combined
+/// layout writes, so it plays alone at the layer's quality. The header and
+/// comments are the base's, with the
+/// combined layout and codebooks; a parametric base's layer codes mid/side,
+/// so its merge is mid/side.
+///
+/// # Errors
+/// Fails when `layer` is not this base's layer, either stream is damaged,
+/// or `table` is not the one the header names.
+pub fn merge_layer(base: &[u8], layer: &[u8], table: &HqModel) -> Result<Vec<u8>> {
+    let mut stream = DacStream::parse(base)?;
+    stream.attach_layer(layer)?;
+    let codes = stream.decode_all(table)?;
+    write_dac(&stream.info, table, &codes)
+}
+
+/// Splits one HQ stream into a base and the layer that restores it.
+///
+/// The base holds the first `codebooks` codebooks per channel; the
+/// enhancement layer (`.picol`) brings it back to all of them, `group` base
+/// pages per layer page. This is the reverse of [`merge_layer`],
+/// and what an encode with `codebooks` and a layer up to the stream's
+/// codebooks writes. The base keeps the header and comments.
+///
+/// # Errors
+/// Fails when the stream is damaged or parametric (it holds only the mid's
+/// codes, and the layer of a parametric base needs the side's), when
+/// `codebooks` is not fewer than the stream's, or `table` is not the one the
+/// header names.
+pub fn split_layer(
+    stream: &[u8],
+    codebooks: usize,
+    table: &HqModel,
+    group: usize,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let whole = DacStream::parse(stream)?;
+    let info = &whole.info;
+    ensure!(
+        !matches!(info.layout, ChannelLayout::Parametric(_)),
+        "a parametric stream holds only the mid's codes; a layer over its base would need the side's"
+    );
+    ensure!(
+        codebooks >= 1 && info.codebooks.iter().any(|&b| codebooks < b),
+        "a base of {codebooks} codebooks per channel: it needs 1 to fewer than the stream's {:?}",
+        info.codebooks
+    );
+    let codes = whole.decode_all(table)?;
+    let base_books: Vec<usize> = info.codebooks.iter().map(|&b| b.min(codebooks)).collect();
+    let base_codes: Vec<Vec<u16>> = codes
+        .iter()
+        .zip(&info.codebooks)
+        .zip(&base_books)
+        .map(|((c, &n), &k)| {
+            c.chunks(n)
+                .flat_map(|frame| frame[..k].iter().copied())
+                .collect()
+        })
+        .collect();
+    let base_info = DacInfo {
+        codebooks: base_books,
+        ..info.clone()
+    };
+    let base = write_dac(&base_info, table, &base_codes)?;
+    let layer = write_dac_layer(
+        &DacStream::parse(&base)?,
+        info.layout,
+        info.codebooks.clone(),
+        table,
+        &codes,
+        group,
+    )?;
+    Ok((base, layer))
+}
+
 /// Writes an HQ stream like [`write_dac`], with each page's parametric
 /// stereo data ([`crate::pstereo::write_pages`]) for that layout; `parameters`
 /// must be empty for the others.
@@ -1224,6 +1301,127 @@ mod tests {
             // A layer is not a stream of its own.
             assert!(DacStream::parse(&layer).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn merged_layers_are_one_stream_of_the_combined_codebooks() -> Result<()> {
+        let config = pstereo::Config::new(10, 4)?;
+        for (base_layout, base_books, layout, books, length) in [
+            (
+                ChannelLayout::Mono,
+                vec![5],
+                ChannelLayout::Mono,
+                vec![12],
+                512 * 300 + 9,
+            ),
+            (
+                ChannelLayout::LeftRight,
+                vec![9, 9],
+                ChannelLayout::LeftRight,
+                vec![16, 16],
+                512 * 200,
+            ),
+            (
+                ChannelLayout::MidSide,
+                vec![9, 4],
+                ChannelLayout::MidSide,
+                vec![14, 9],
+                512 * 500,
+            ),
+            (
+                ChannelLayout::Parametric(config),
+                vec![3],
+                ChannelLayout::MidSide,
+                vec![9, 6],
+                512 * 170,
+            ),
+        ] {
+            let mut i = info(base_layout, base_books, length);
+            i.tags = vec!["TITLE=merged".to_owned()];
+            let frames = i.frames();
+            let combined: Vec<Vec<u16>> = books
+                .iter()
+                .zip(21..)
+                .map(|(&n, seed)| codes(frames, n, seed))
+                .collect();
+            let (base, layer) = base_and_layer(&i, layout, &books, &combined, 4)?;
+            let merged = merge_layer(&base, &layer, table()?)?;
+            // Byte for byte what writing the combined codes as one stream gives.
+            let one = DacInfo {
+                layout,
+                codebooks: books,
+                ..i
+            };
+            assert_eq!(merged, write_dac(&one, table()?, &combined)?);
+            let stream = DacStream::parse(&merged)?;
+            assert!(!stream.has_layer());
+            assert_eq!(stream.info, one);
+            assert_eq!(stream.decode_all(table()?)?, combined);
+        }
+        // Another encode's layer is refused.
+        let i = info(ChannelLayout::MidSide, vec![4, 2], 512 * 400);
+        let frames = i.frames();
+        let a = vec![codes(frames, 12, 1), codes(frames, 6, 2)];
+        let b = vec![codes(frames, 12, 3), codes(frames, 6, 4)];
+        let (base, _) = base_and_layer(&i, ChannelLayout::MidSide, &[12, 6], &a, 4)?;
+        let (_, other_layer) = base_and_layer(&i, ChannelLayout::MidSide, &[12, 6], &b, 4)?;
+        assert!(merge_layer(&base, &other_layer, table()?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn split_layer_is_merge_layer_reversed() -> Result<()> {
+        for (layout, books, n, length) in [
+            (ChannelLayout::Mono, vec![12], 5, 512 * 300 + 9),
+            (ChannelLayout::LeftRight, vec![16, 16], 9, 512 * 200),
+            (ChannelLayout::MidSide, vec![14, 9], 4, 512 * 500),
+            (ChannelLayout::MidSide, vec![16, 16], 3, 700),
+        ] {
+            let mut one = info(layout, books.clone(), length);
+            one.tags = vec!["TITLE=split".to_owned()];
+            let frames = one.frames();
+            let all: Vec<Vec<u16>> = books
+                .iter()
+                .zip(31..)
+                .map(|(&b, seed)| codes(frames, b, seed))
+                .collect();
+            let whole = write_dac(&one, table()?, &all)?;
+            let (base, layer) = split_layer(&whole, n, table()?, DEFAULT_LAYER_GROUP)?;
+            // The base: the stream's first n codebooks, with its header and comments.
+            let base_books: Vec<usize> = books.iter().map(|&b| b.min(n)).collect();
+            let base_info = DacInfo {
+                codebooks: base_books.clone(),
+                ..one
+            };
+            let cut: Vec<Vec<u16>> = all
+                .iter()
+                .zip(&books)
+                .zip(&base_books)
+                .map(|((c, &b), &k)| prefix(c, b, k))
+                .collect();
+            assert_eq!(base, write_dac(&base_info, table()?, &cut)?);
+            // The layer: what an encode of the base and that layer writes.
+            let (_, expected) =
+                base_and_layer(&base_info, layout, &books, &all, DEFAULT_LAYER_GROUP)?;
+            assert_eq!(layer, expected);
+            // And merging them back gives the stream, byte for byte.
+            assert_eq!(merge_layer(&base, &layer, table()?)?, whole);
+        }
+        let i = info(ChannelLayout::LeftRight, vec![9, 9], 512 * 100);
+        let frames = i.frames();
+        let whole = write_dac(&i, table()?, &[codes(frames, 9, 1), codes(frames, 9, 2)])?;
+        assert!(split_layer(&whole, 9, table()?, DEFAULT_LAYER_GROUP).is_err());
+        assert!(split_layer(&whole, 0, table()?, DEFAULT_LAYER_GROUP).is_err());
+        let p = info(
+            ChannelLayout::Parametric(pstereo::Config::new(10, 4)?),
+            vec![9],
+            512 * 100,
+        );
+        let parameters = vec![vec![7_u8, 1]; p.pages().len()];
+        let parametric =
+            write_dac_parametric(&p, table()?, &[codes(p.frames(), 9, 3)], &parameters)?;
+        assert!(split_layer(&parametric, 3, table()?, DEFAULT_LAYER_GROUP).is_err());
         Ok(())
     }
 

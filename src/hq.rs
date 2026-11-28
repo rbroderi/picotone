@@ -16,7 +16,7 @@ use picotone::dac;
 use picotone::declick;
 use picotone::encode::hq::{DECODER_NAME, join_books, load_decoder, load_table};
 use picotone::hqstream::HqStream;
-use picotone::pico::{ChannelLayout, DacStream};
+use picotone::pico::{self, ChannelLayout, Codec, DacStream};
 
 /// The table a stream was coded with: `explicit`, or the HQ table in `dir` with its hash.
 pub(crate) fn find_table(dir: &Path, explicit: Option<&Path>, hash: u64) -> Result<HqModel> {
@@ -113,6 +113,122 @@ pub(crate) fn decode(
 /// Reads an HQ stream.
 pub(crate) fn parse(bytes: &[u8]) -> Result<DacStream> {
     DacStream::parse(bytes).context("reading the HQ stream")
+}
+
+/// Reads an HQ `.pico` file.
+fn read_hq(path: &Path) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    ensure!(
+        matches!(pico::codec_of(&bytes)?, Codec::Dac44),
+        "{} is not an HQ file (only HQ files have layers)",
+        path.display()
+    );
+    Ok(bytes)
+}
+
+/// Writes `bytes` to `path` and reports it; `seconds` sizes the bitrate.
+fn write_part(path: &Path, bytes: &[u8], seconds: f64, what: &str) -> Result<()> {
+    std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))?;
+    let kbps = if seconds > 0.0 {
+        picotone::config::to_f64(8 * bytes.len()) / seconds / 1000.0
+    } else {
+        0.0
+    };
+    eprintln!(
+        "wrote {} ({} bytes, {kbps:.2} kbps; {what})",
+        path.display(),
+        bytes.len()
+    );
+    Ok(())
+}
+
+/// Playable seconds of a stream.
+fn seconds(stream: &DacStream) -> f64 {
+    picotone::config::to_f64(stream.info.playable_samples()) / f64::from(dac::SAMPLE_RATE)
+}
+
+/// `picotone merge`: a base and its layer as one stream of all the codebooks.
+pub(crate) fn merge(
+    input: &Path,
+    output: &Path,
+    layer: Option<&Path>,
+    tables: &Path,
+    table: Option<&Path>,
+) -> Result<()> {
+    let layer_file = layer.map_or_else(|| layer_path(input), Path::to_path_buf);
+    ensure!(
+        output != input && output != layer_file,
+        "the output would overwrite an input"
+    );
+    let bytes = read_hq(input)?;
+    let layer_bytes = std::fs::read(&layer_file)
+        .with_context(|| format!("reading the layer {}", layer_file.display()))?;
+    let table = find_table(tables, table, parse(&bytes)?.info.table_hash)?;
+    let merged = pico::merge_layer(&bytes, &layer_bytes, &table)
+        .with_context(|| format!("merging {} with {}", input.display(), layer_file.display()))?;
+    let stream = parse(&merged)?;
+    write_part(
+        output,
+        &merged,
+        seconds(&stream),
+        &format!(
+            "{}, {} codebooks",
+            stream.info.layout.name(),
+            join_books(&stream.info.codebooks)
+        ),
+    )?;
+    if layer_path(output).is_file() {
+        eprintln!(
+            "note: {} is not a layer of the merged file; delete it",
+            layer_path(output).display()
+        );
+    }
+    Ok(())
+}
+
+/// `picotone split-layer`: a stream as a base with fewer codebooks and the
+/// layer that restores the rest.
+pub(crate) fn split_layer(
+    input: &Path,
+    output: &Path,
+    codebooks: usize,
+    tables: &Path,
+    table: Option<&Path>,
+) -> Result<()> {
+    let layer_file = layer_path(output);
+    ensure!(
+        output != input && layer_file != input,
+        "the output would overwrite the input"
+    );
+    let bytes = read_hq(input)?;
+    if layer_path(input).is_file() {
+        eprintln!(
+            "note: {} is not used; split-layer splits {} alone (merge them first to split the whole)",
+            layer_path(input).display(),
+            input.display()
+        );
+    }
+    let table = find_table(tables, table, parse(&bytes)?.info.table_hash)?;
+    let (base, layer) = pico::split_layer(&bytes, codebooks, &table, pico::DEFAULT_LAYER_GROUP)?;
+    let stream = parse(&base)?;
+    let all = parse(&bytes)?.info.codebooks;
+    let secs = seconds(&stream);
+    write_part(
+        output,
+        &base,
+        secs,
+        &format!(
+            "{}, {} codebooks",
+            stream.info.layout.name(),
+            join_books(&stream.info.codebooks)
+        ),
+    )?;
+    write_part(
+        &layer_file,
+        &layer,
+        secs,
+        &format!("the layer to {} codebooks", join_books(&all)),
+    )
 }
 
 /// Prints what an HQ stream holds; `size` is the base's bytes, `layer_size`
