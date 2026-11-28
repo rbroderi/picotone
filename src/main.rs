@@ -189,6 +189,12 @@ struct EncodeOptions {
     /// (default: the same as `--layer-codebooks`).
     #[arg(long)]
     layer_side_codebooks: Option<usize>,
+    /// HQ: also write base-only files with fewer codebooks, cut from the same encode:
+    /// `--split-codebooks 3,5` writes `song_q3.pico` and `song_q5.pico` next to `song.pico`
+    /// (each value 1 to one less than `--codebooks`). They keep the main file's stereo layout
+    /// and tags, and each plays alone.
+    #[arg(long, value_delimiter = ',', value_name = "N,...")]
+    split_codebooks: Vec<usize>,
     /// HQ parametric stereo: parameter bands, 20 (default) or 10 (about half the rate).
     #[arg(long)]
     ps_bands: Option<usize>,
@@ -392,7 +398,28 @@ fn write_encoded(output: &Path, encoded: &encode::Encoded) -> Result<()> {
             layer_file.display()
         );
     }
+    for (k, split) in &encoded.splits {
+        let path = split_path(output, *k);
+        std::fs::write(&path, split).with_context(|| format!("writing {}", path.display()))?;
+        eprintln!(
+            "wrote {} ({} bytes, {:.2} kbps; {k} codebooks)",
+            path.display(),
+            split.len(),
+            kbps(split.len(), encoded.seconds)
+        );
+    }
     Ok(())
+}
+
+/// Where `--split-codebooks` writes the `k`-codebook file: `song.pico` -> `song_q3.pico`.
+fn split_path(output: &Path, k: usize) -> PathBuf {
+    let stem = output
+        .file_stem()
+        .map_or_else(Default::default, |s| s.to_string_lossy());
+    let ext = output
+        .extension()
+        .map_or_else(|| "pico".into(), |e| e.to_string_lossy());
+    output.with_file_name(format!("{stem}_q{k}.{ext}"))
 }
 
 fn print_info(stream: &Stream, size: usize) -> Result<()> {
@@ -467,6 +494,7 @@ impl EncodeOptions {
             side_codebooks: self.side_codebooks,
             layer_codebooks: self.layer_codebooks,
             layer_side_codebooks: self.layer_side_codebooks,
+            split_codebooks: self.split_codebooks.clone(),
             ps_bands: self.ps_bands,
             ps_frames: self.ps_frames,
             stride: self.stride,

@@ -81,6 +81,17 @@ target\release\picotone decode song.pico song.wav      # uses song.picol when it
 
 The two parts cost 1-3% more than one file of all the codebooks. See [FORMAT.md](FORMAT.md#enhancement-layers-picol-hq-only).
 
+The same encode can also write standalone lower-quality copies, cut from its codes, with no second pass through
+the encoder network:
+
+```powershell
+target\release\picotone encode song.flac song.pico --codebooks 9 --layer-codebooks 16 --split-codebooks 3,5
+# song.pico (q9), song.picol (to q16), song_q3.pico and song_q5.pico
+```
+
+Each `song_qN.pico` plays on its own and is byte for byte what `--codebooks N` with the same stereo layout would
+write (the layout and tags are the main file's).
+
 Encode a seamless loop, so the end joins the start with no click:
 
 ```powershell
@@ -120,6 +131,7 @@ slightly better quality at no decode cost.
 | `--side-codebooks` | `--codebooks` | HQ mid/side: codebooks for the side |
 | `--layer-codebooks` | none | HQ: also write OUTPUT.picol, a layer up to this many codebooks (2–16, not 10) |
 | `--layer-side-codebooks` | `--layer-codebooks` | HQ mid/side or parametric base: the side's codebooks with the layer |
+| `--split-codebooks N,...` | none | HQ: also write `OUTPUT_qN.pico` for each N (1 to one less than `--codebooks`), base-only files cut from the same encode, with the main file's stereo layout and tags |
 | `--ps-bands` | `20` | HQ parametric stereo: parameter bands, 20 or 10 (about half the rate) |
 | `--ps-frames` | `8` | HQ parametric stereo: frames per parameter set, 1, 2, 4, 8 (10.8 sets/s) or 16; the rate is about inversely proportional |
 | `-b, --bandwidth` | `6` | EnCodec only: target kbps; sets the number of codebooks |
