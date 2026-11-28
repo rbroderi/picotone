@@ -148,6 +148,10 @@ enum CrossfadeChoice {
 }
 
 #[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent command-line flags"
+)]
 struct EncodeOptions {
     /// Use EnCodec instead of the HQ model: encodec-24k for mono, encodec-48k for stereo.
     #[arg(long)]
@@ -207,8 +211,14 @@ struct EncodeOptions {
     #[arg(long = "loop")]
     looped: bool,
     /// A `KEY=value` comment to store (TITLE, ARTIST, LICENSE, ...); repeatable.
+    /// The input's own tags are stored too (unless --skip-tags); a --tag
+    /// replaces the input's tags with the same KEY.
     #[arg(long = "tag", value_name = "KEY=VALUE")]
     tags: Vec<String>,
+    /// Don't copy the input file's tags (title, artist, album, ...) into the
+    /// output; only --tag values are stored.
+    #[arg(long)]
+    skip_tags: bool,
     /// cx2 table to code with, instead of the model's default in the tables directory.
     #[arg(long)]
     table: Option<PathBuf>,
@@ -481,7 +491,7 @@ fn encode_file(
     input: &Path,
     options: &EncodeOptions,
 ) -> Result<encode::Encoded> {
-    let source = audio::read(input)?;
+    let (source, input_tags) = audio::read_with_tags(input)?;
     eprintln!(
         "read {}: {} Hz, {} channel(s), {:.2} s",
         input.display(),
@@ -489,7 +499,19 @@ fn encode_file(
         source.channels.len(),
         source.seconds()
     );
-    let encoded = encode::encode(models, source, &options.to_library(), &mut |m| {
+    let mut library = options.to_library();
+    if !options.skip_tags && !input_tags.is_empty() {
+        // The input's tags first, without the keys a --tag sets; then the --tag values.
+        let key = |t: &str| t.split_once('=').map_or(t, |(k, _)| k).to_uppercase();
+        let explicit: Vec<String> = library.tags.iter().map(|t| key(t)).collect();
+        let copied: Vec<String> = input_tags
+            .into_iter()
+            .filter(|t| !explicit.contains(&key(t)))
+            .collect();
+        eprintln!("copied {} tag(s) from the input", copied.len());
+        library.tags = copied.into_iter().chain(library.tags).collect();
+    }
+    let encoded = encode::encode(models, source, &library, &mut |m| {
         eprintln!("{m}");
     })?;
     if let (Some(path), Header::Hq(info), Some(codes)) =

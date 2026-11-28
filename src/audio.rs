@@ -15,7 +15,9 @@ use rayon::prelude::*;
 #[cfg(feature = "audio-io")]
 use symphonia::core::audio::SampleBuffer;
 #[cfg(feature = "audio-io")]
-use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+use symphonia::core::codecs::{
+    CODEC_TYPE_FLAC, CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CODEC_TYPE_VORBIS, DecoderOptions,
+};
 #[cfg(feature = "audio-io")]
 use symphonia::core::errors::Error as SymphoniaError;
 #[cfg(feature = "audio-io")]
@@ -23,7 +25,7 @@ use symphonia::core::formats::FormatOptions;
 #[cfg(feature = "audio-io")]
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 #[cfg(feature = "audio-io")]
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey, Value};
 #[cfg(feature = "audio-io")]
 use symphonia::core::probe::Hint;
 
@@ -143,6 +145,22 @@ const fn narrow(v: f64) -> f32 {
 /// Fails when the file cannot be opened or decoded.
 #[cfg(feature = "audio-io")]
 pub fn read(path: &Path) -> Result<Audio> {
+    Ok(read_with_tags(path)?.0)
+}
+
+/// Decodes the first audio track like [`read`], and returns the file's tags.
+///
+/// The tags are `KEY=value` comments (Vorbis comment names: TITLE, ARTIST,
+/// ALBUM, TRACKNUMBER, ...), from the container (ID3, ...) and the stream. Vorbis
+/// comments (Ogg Vorbis, Opus, FLAC) keep their own field names; other tag
+/// formats (ID3, MP4, ...) get the Vorbis name of the keys Symphonia
+/// recognises, and keep other keys only if they are valid Vorbis comment
+/// names (uppercased). Binary values (cover art) and empty values are left out.
+///
+/// # Errors
+/// Fails when the file cannot be opened or decoded.
+#[cfg(feature = "audio-io")]
+pub fn read_with_tags(path: &Path) -> Result<(Audio, Vec<String>)> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let stream = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
@@ -157,7 +175,16 @@ pub fn read(path: &Path) -> Result<Audio> {
             &MetadataOptions::default(),
         )
         .with_context(|| format!("{} is not a supported audio file", path.display()))?;
+    let mut tags = Vec::new();
+    let mut probed = probed;
+    if let Some(revision) = probed.metadata.get().as_ref().and_then(|m| m.current()) {
+        collect_tags(revision, false, &mut tags);
+    }
     let mut format = probed.format;
+    let vorbis_comments = format.tracks().iter().any(|t| {
+        [CODEC_TYPE_VORBIS, CODEC_TYPE_OPUS, CODEC_TYPE_FLAC].contains(&t.codec_params.codec)
+    });
+    collect_all(&mut *format, vorbis_comments, &mut tags);
     let track = format
         .tracks()
         .iter()
@@ -199,15 +226,115 @@ pub fn read(path: &Path) -> Result<Audio> {
             Err(e) => return Err(e).context("decoding audio"),
         }
     }
+    // The Ogg reader queues the comment header while it reads the first
+    // packets, so look again once the stream has been read.
+    collect_all(&mut *format, vorbis_comments, &mut tags);
     let sample_rate = sample_rate.context("unknown sample rate")?;
     let c = channel_count.context("unknown channel count")?;
     ensure!(c > 0, "audio has no channels");
     let channels = (0..c)
         .map(|ch| interleaved.iter().skip(ch).step_by(c).copied().collect())
         .collect();
-    Ok(Audio {
-        sample_rate,
-        channels,
+    Ok((
+        Audio {
+            sample_rate,
+            channels,
+        },
+        tags,
+    ))
+}
+
+/// Appends the tags of every metadata revision the reader has queued.
+#[cfg(feature = "audio-io")]
+fn collect_all(
+    format: &mut dyn symphonia::core::formats::FormatReader,
+    raw_keys: bool,
+    out: &mut Vec<String>,
+) {
+    let mut metadata = format.metadata();
+    loop {
+        if let Some(revision) = metadata.current() {
+            collect_tags(revision, raw_keys, out);
+        }
+        if metadata.is_latest() {
+            break;
+        }
+        drop(metadata.pop());
+    }
+}
+
+/// Appends a metadata revision's tags to `out` as `KEY=value`, once each;
+/// `raw_keys`: the tags are Vorbis comments, so their keys stay as they are.
+#[cfg(feature = "audio-io")]
+fn collect_tags(revision: &MetadataRevision, raw_keys: bool, out: &mut Vec<String>) {
+    for tag in revision.tags() {
+        let value = match &tag.value {
+            Value::Binary(_) | Value::Flag => continue,
+            Value::String(s) => s.trim().to_owned(),
+            other => other.to_string(),
+        };
+        if value.is_empty() {
+            continue;
+        }
+        let key = match tag.std_key.and_then(vorbis_name) {
+            Some(name) if !raw_keys => name.to_owned(),
+            // ID3 user text frames come as "TXXX:NAME"; NAME is the comment name.
+            _ => {
+                let raw = tag.key.trim();
+                let raw = if raw_keys {
+                    raw
+                } else {
+                    raw.strip_prefix("TXXX:").unwrap_or(raw)
+                };
+                raw.to_uppercase()
+            }
+        };
+        // A Vorbis comment field name: printable ASCII 0x20..=0x7D, no '='.
+        if key.is_empty() || !key.bytes().all(|b| (0x20..=0x7D).contains(&b) && b != b'=') {
+            continue;
+        }
+        let comment = format!("{key}={value}");
+        if !out.contains(&comment) {
+            out.push(comment);
+        }
+    }
+}
+
+/// The Vorbis comment name of a standard tag key, for the common ones.
+#[cfg(feature = "audio-io")]
+const fn vorbis_name(key: StandardTagKey) -> Option<&'static str> {
+    use StandardTagKey as K;
+    Some(match key {
+        K::TrackTitle => "TITLE",
+        K::Artist => "ARTIST",
+        K::Album => "ALBUM",
+        K::AlbumArtist => "ALBUMARTIST",
+        K::TrackNumber => "TRACKNUMBER",
+        K::TrackTotal => "TRACKTOTAL",
+        K::DiscNumber => "DISCNUMBER",
+        K::DiscTotal => "DISCTOTAL",
+        K::Date => "DATE",
+        K::OriginalDate => "ORIGINALDATE",
+        K::Genre => "GENRE",
+        K::Composer => "COMPOSER",
+        K::Conductor => "CONDUCTOR",
+        K::Performer => "PERFORMER",
+        K::Lyricist => "LYRICIST",
+        K::Comment => "COMMENT",
+        K::Description => "DESCRIPTION",
+        K::Copyright => "COPYRIGHT",
+        K::License => "LICENSE",
+        K::Label => "LABEL",
+        K::IdentIsrc => "ISRC",
+        K::Language => "LANGUAGE",
+        K::Encoder => "ENCODER",
+        K::EncodedBy => "ENCODED-BY",
+        K::Url => "URL",
+        K::ReplayGainTrackGain => "REPLAYGAIN_TRACK_GAIN",
+        K::ReplayGainTrackPeak => "REPLAYGAIN_TRACK_PEAK",
+        K::ReplayGainAlbumGain => "REPLAYGAIN_ALBUM_GAIN",
+        K::ReplayGainAlbumPeak => "REPLAYGAIN_ALBUM_PEAK",
+        _ => return None,
     })
 }
 
