@@ -128,7 +128,8 @@ slightly better quality at no decode cost.
 | `--crossfade` | `triangle` | `triangle` (EnCodec's) or `edge` (skips the damaged segment edges; helps with short overlaps) |
 | `--beam` | `8` | Quantiser beam width. `--beam 1` gives the reference implementation's greedy codes |
 | `--loop` | off | Encode as a gapless loop |
-| `--tag KEY=value` | none | A comment (TITLE, ARTIST, LICENSE, ...); repeatable |
+| `--tag KEY=value` | none | A comment (TITLE, ARTIST, LICENSE, ...); repeatable. Replaces the input's tags with the same KEY |
+| `--skip-tags` | off | Don't copy the input file's own tags (Vorbis comments, FLAC, ID3, MP4) into the output; by default they are copied |
 | `--table` | the model's default | The cx2 table to code with |
 | `--threads` | all cores | Worker threads |
 
