@@ -24,6 +24,7 @@ import type {
   ErrorResponse,
   DecodeStats,
   Fault,
+  HqWorkers,
   InitRequest,
   ModelInfo,
   ModelName,
@@ -36,6 +37,7 @@ export type {
   BackendOption,
   Fault,
   BuildInfo,
+  HqWorkers,
   BuildPreference,
   ErrorCode,
   DecodeStats,
@@ -74,6 +76,12 @@ export interface PicotoneOptions {
   readonly backend?: BackendOption;
   /** Worker script URL of the `webgpu` backend (a module worker). Defaults to `<baseUrl>gpu-worker.js`. */
   readonly gpuWorkerUrl?: string | URL;
+  /**
+   * The `webgpu` backend's HQ helper workers: `cx2` page decoders and `render` synthesis workers, each
+   * defaulting to `min(2, max(0, navigator.hardwareConcurrency - 2))`; 0 runs that stage in the GPU worker
+   * itself. The output is the same either way. `build.hqWorkers` says how many started.
+   */
+  readonly hqWorkers?: HqWorkers;
   /** Called once when `auto` switches from `webgpu` to `wasm` after a device loss, with the new `build`. */
   readonly onBackendChange?: (build: BuildInfo) => void;
   /** Test hook: a fault for the `webgpu` worker to inject (see {@link Fault}). */
@@ -255,7 +263,7 @@ async function startWorker(start: WorkerStart, timeoutMs: number | null = null):
     }
     const onMessage = (event: MessageEvent<Response>): void => {
       const message = event.data;
-      if (message.id !== 0) {
+      if (message.id !== 0 || (message.type !== "ready" && message.type !== "error")) {
         return;
       }
       worker.removeEventListener("message", onMessage);
@@ -324,7 +332,10 @@ export class PicotoneDecoder {
     this.#attach(started.worker);
   }
 
-  /** The backend and build in use and why it was chosen (after an `auto` switch, the WebAssembly one). */
+  /**
+   * The backend and build in use and why it was chosen (after an `auto` switch, the WebAssembly one). On the GPU
+   * backend it follows the HQ helper workers as they start or drop out (`hqWorkers`, `reason`).
+   */
   get build(): BuildInfo {
     return this.#build;
   }
@@ -357,7 +368,12 @@ export class PicotoneDecoder {
     const gpuStart: WorkerStart = {
       url: url(options.gpuWorkerUrl, "gpu-worker.js"),
       name: "picotone-gpu",
-      init: { ...common, backend: "webgpu", ...(options.fault === undefined ? {} : { fault: options.fault }) },
+      init: {
+        ...common,
+        backend: "webgpu",
+        ...(options.fault === undefined ? {} : { fault: options.fault }),
+        ...(options.hqWorkers === undefined ? {} : { hqWorkers: options.hqWorkers }),
+      },
     };
     let started: { worker: Worker; build: BuildInfo };
     if (mode === "auto") {
@@ -378,6 +394,13 @@ export class PicotoneDecoder {
 
   #attach(worker: Worker): void {
     worker.addEventListener("message", (event: MessageEvent<Response>) => {
+      // The GPU worker's build updates (its HQ helpers came up or dropped out).
+      if (event.data.type === "build") {
+        if (worker === this.#worker) {
+          this.#build = event.data.build;
+        }
+        return;
+      }
       const pending = this.#listeners.get(event.data.id);
       // Replies of a worker this decoder has left (the GPU worker after a switch) are dropped.
       if (pending?.worker === worker) {
@@ -893,6 +916,7 @@ function lostStats(
     networkMs: Number.NaN,
     firstChunkMemoryBytes: Number.NaN,
     memoryBytes: Number.NaN,
+    helperMemoryBytes: [],
     layered: layer?.layered ?? false,
     layerError: layer?.layerError ?? null,
     backend: "webgpu",

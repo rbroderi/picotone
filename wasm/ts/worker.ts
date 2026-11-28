@@ -195,6 +195,7 @@ async function start(request: InitRequest): Promise<Runtime> {
           isSecureContext: secure,
           backend: "wasm",
           gpu: null,
+          hqWorkers: { cx2: 0, render: 0 },
           reason: `cross-origin isolated: running ${pkg.threadCount()} rayon threads`,
         },
       };
@@ -221,6 +222,7 @@ async function start(request: InitRequest): Promise<Runtime> {
           isSecureContext: secure,
           backend: "wasm",
           gpu: null,
+          hqWorkers: { cx2: 0, render: 0 },
           reason: `single-threaded, relaxed SIMD: ${reason}`,
         },
       };
@@ -240,6 +242,7 @@ async function start(request: InitRequest): Promise<Runtime> {
       isSecureContext: secure,
       backend: "wasm",
       gpu: null,
+      hqWorkers: { cx2: 0, render: 0 },
       reason: `single-threaded, ${simd}: ${reason}`,
     },
   };
@@ -426,6 +429,7 @@ async function decode(request: DecodeRequest): Promise<void> {
         networkMs: stream.networkMs,
         firstChunkMemoryBytes,
         memoryBytes: memory.buffer.byteLength,
+        helperMemoryBytes: [],
         layered,
         layerError,
         backend: "wasm",

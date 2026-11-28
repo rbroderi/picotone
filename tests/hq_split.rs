@@ -23,7 +23,7 @@ use picotone::player::{
 };
 use picotone::pstereo;
 use picotone::scale;
-use picotone::vocos::VocosDecoder;
+use picotone::vocos::{self, VocosDecoder};
 use picotone::weights::Weights;
 use rayon::prelude::*;
 
@@ -534,6 +534,146 @@ fn raw_split_decode_is_the_trimmed_stream() -> Result<()> {
                 "{}: raw from {start}",
                 case.name
             );
+        }
+    }
+    Ok(())
+}
+
+/// How [`helper_split`] shares the work out, as the browser's helper workers
+/// do: pages range-decoded elsewhere ([`SplitPlayer::supply_page`]) and the
+/// synthesis done elsewhere ([`SplitPlayer::supply_signals`]).
+#[derive(Clone, Copy, Debug)]
+enum Helpers {
+    /// Every page elsewhere, supplied last to first; the synthesis elsewhere.
+    Both,
+    /// Every other page elsewhere; the synthesis in the player.
+    SomePages,
+    /// No page elsewhere; the synthesis elsewhere.
+    Render,
+}
+
+/// As [`split`], the pages and the synthesis shared out as `helpers` says.
+/// With the synthesis elsewhere, three windows are planned ahead (two on the
+/// GPU, one rendering), as in the browser.
+fn helper_split(
+    fx: &Fixture,
+    case: &Case,
+    codes: &[Vec<u16>],
+    tables: &Tables,
+    (start, max_frames, helpers): (usize, usize, Helpers),
+) -> Result<Vec<f32>> {
+    let mut pages = DacStream::parse(&case.bytes)?;
+    if let Some(layer) = &case.layer {
+        pages.attach_layer(layer)?;
+    }
+    let table = table()?;
+    let synthesis = vocos::Synthesis::new(4 * HOP)?;
+    let mut scratch = vocos::RenderScratch::new();
+    let mut p = open_split(fx, case, tables, start, false)?;
+    let (mut out, mut next) = (Vec::new(), start);
+    let mut queue = VecDeque::new();
+    let mut first = true;
+    let depth = if matches!(helpers, Helpers::SomePages) { 2 } else { 3 };
+    loop {
+        while queue.len() < depth {
+            let want = if first { p.first_frames() } else { max_frames };
+            first = false;
+            let range = p.pages_for(want);
+            ensure!(range.end <= p.page_count(), "{}: pages", case.name);
+            let picked: Vec<usize> = match helpers {
+                Helpers::Both => range.rev().collect(),
+                Helpers::SomePages => range.filter(|i| i % 2 == 0).collect(),
+                Helpers::Render => Vec::new(),
+            };
+            for index in picked {
+                let page = pages.decode_page(&table, index)?.concat();
+                ensure!(
+                    p.supply_page(index, &page[1..]).is_err(),
+                    "{}: short page",
+                    case.name
+                );
+                p.supply_page(index, &page)?;
+            }
+            match p.plan(want)? {
+                Some(window) => {
+                    let cut = p.last_cut().context("no cut")?;
+                    queue.push_back((window, cut));
+                }
+                None => break,
+            }
+        }
+        let Some((window, (from, to))) = queue.pop_front() else {
+            break;
+        };
+        let (heads, gains) = network(fx, case, codes, &window)?;
+        let chunk = if matches!(helpers, Helpers::SomePages) {
+            let heads: Vec<&[f32]> = heads.iter().map(Vec::as_slice).collect();
+            let gains: Vec<Option<&[f32]>> = gains.iter().map(Option::as_deref).collect();
+            p.supply(&heads, &gains)?
+        } else {
+            let mut signals = Vec::new();
+            for (head, gains) in heads.iter().zip(&gains) {
+                let samples = synthesis.render_head_with(head, gains.as_deref(), &mut scratch)?;
+                signals.push(samples[from..to].to_vec());
+            }
+            let mut short = signals.clone();
+            ensure!(short[0].pop().is_some(), "{}: an empty window", case.name);
+            ensure!(
+                p.supply_signals(short).is_err(),
+                "{}: short signals",
+                case.name
+            );
+            p.supply_signals(signals)?
+        };
+        if let Some(chunk) = chunk {
+            take(&chunk, &mut next, &mut out);
+        }
+    }
+    ensure!(
+        p.supply_page(0, &[]).is_err(),
+        "{}: a used page was taken",
+        case.name
+    );
+    while let Some(chunk) = p.finish()? {
+        take(&chunk, &mut next, &mut out);
+    }
+    ensure!(next == p.audio_length(), "{}: ended at {next}", case.name);
+    Ok(out)
+}
+
+/// Pages range-decoded and windows rendered outside the player (as the
+/// browser's helper workers do) give the player's output bit for bit, for
+/// every layout, loop and layer, whole and from seeks.
+#[test]
+fn helper_pages_and_renders_equal_the_player() -> Result<()> {
+    let tables = tables()?;
+    for name in ["vocos_tiny.safetensors", "vocos_tiny_pf.safetensors"] {
+        let fx = fixture(name)?;
+        for case in cases(&fx)? {
+            let codes = all_codes(&case)?;
+            let channels = DacStream::parse(&case.bytes)?.info.layout.output_channels();
+            let total = reference(&fx, &case, &tables, 0)?.len() / channels;
+            let starts: Vec<usize> = [0, 2426, total * 37 / 100, total - 1]
+                .into_iter()
+                .filter(|&s| s < total)
+                .collect();
+            starts.par_iter().try_for_each(|&start| -> Result<()> {
+                let want = reference(&fx, &case, &tables, start)?;
+                for helpers in [Helpers::Both, Helpers::SomePages, Helpers::Render] {
+                    for max_frames in [80, 37] {
+                        let got =
+                            helper_split(&fx, &case, &codes, &tables, (start, max_frames, helpers))?;
+                        ensure!(
+                            same_bits(&got, &want),
+                            "{} ({name}): start {start}, {max_frames} frames, {helpers:?}: {} of {} values",
+                            case.name,
+                            got.len(),
+                            want.len()
+                        );
+                    }
+                }
+                Ok(())
+            })?;
         }
     }
     Ok(())

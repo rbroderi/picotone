@@ -171,6 +171,9 @@ pub struct HqStream<'a> {
     drop: usize,
     /// Playable sample the next returned part starts at.
     emitted: usize,
+    /// Pages range-decoded elsewhere ([`HqStream::supply_page`]), by index:
+    /// used in place of decoding them here.
+    external: std::collections::HashMap<usize, Vec<Vec<u16>>>,
 }
 
 /// A span is split for idle threads only into pieces of at least this many
@@ -271,7 +274,66 @@ impl<'a> HqStream<'a> {
             trimmer: Some(trimmer),
             drop,
             emitted: start_sample,
+            external: std::collections::HashMap::new(),
         })
+    }
+
+    /// The pages a [`HqStream::plan`] of `max_frames` would range-decode
+    /// (empty when it needs none).
+    #[must_use]
+    pub fn pages_for(&self, max_frames: usize) -> Range<usize> {
+        let range = self.next_range(max_frames);
+        if range.is_empty() {
+            return self.next_page..self.next_page;
+        }
+        self.next_page..self.last_page(self.decoder.window(range, self.frames).end)
+    }
+
+    /// Pages in the stream.
+    #[must_use]
+    pub const fn page_count(&self) -> usize {
+        self.stream.spans.len()
+    }
+
+    /// Takes page `index`'s codes, range-decoded elsewhere: the coded
+    /// channels of [`DacStream::decode_page`] one after another. No plan
+    /// decodes that page then.
+    ///
+    /// # Errors
+    /// Fails when the page was already used or the length does not fit.
+    pub fn supply_page(&mut self, index: usize, codes: &[u16]) -> Result<()> {
+        let span = self
+            .stream
+            .spans
+            .get(index)
+            .context("page index is out of range")?;
+        ensure!(index >= self.next_page, "page {index} was already decoded");
+        let counts = &self.stream.info.codebooks;
+        let total: usize = counts.iter().map(|&n| span.len() * n).sum();
+        ensure!(
+            codes.len() == total,
+            "page {index}'s codes do not fit the stream"
+        );
+        let mut rest = codes;
+        let page = counts
+            .iter()
+            .map(|&n| {
+                let (own, tail) = rest.split_at(span.len() * n);
+                rest = tail;
+                own.to_vec()
+            })
+            .collect();
+        drop(self.external.insert(index, page));
+        Ok(())
+    }
+
+    /// The page after the last one needed to hold frames up to `need`.
+    fn last_page(&self, need: usize) -> usize {
+        let mut last = self.next_page;
+        while last < self.stream.spans.len() && self.stream.spans[last].start < need {
+            last += 1;
+        }
+        last
     }
 
     /// The stream's header.
@@ -348,14 +410,31 @@ impl<'a> HqStream<'a> {
             return Ok(());
         }
         let need = self.decoder.window(range, self.frames).end;
-        let mut last = self.next_page;
-        while last < self.stream.spans.len() && self.stream.spans[last].start < need {
-            last += 1;
-        }
-        let pages = (self.next_page..last)
+        let last = self.last_page(need);
+        let external = &self.external;
+        let decoded = (self.next_page..last)
             .into_par_iter()
-            .map(|index| self.stream.decode_page(self.table, index))
+            .map(|index| {
+                if external.contains_key(&index) {
+                    Ok(None)
+                } else {
+                    self.stream.decode_page(self.table, index).map(Some)
+                }
+            })
             .collect::<Result<Vec<_>>>()?;
+        let mut pages = Vec::with_capacity(decoded.len());
+        for (index, page) in (self.next_page..last).zip(decoded) {
+            pages.push(match page {
+                Some(page) => page,
+                None => self
+                    .external
+                    .remove(&index)
+                    .context("a supplied page is missing")?,
+            });
+        }
+        // Pages before the new position are never read again.
+        let keep = last;
+        self.external.retain(|&i, _| i >= keep);
         for page in pages {
             for (all, codes) in self.codes.iter_mut().zip(page) {
                 all.extend_from_slice(&codes);

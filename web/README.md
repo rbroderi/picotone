@@ -21,7 +21,10 @@ HQ reads the same `dac44_vocos.safetensors` as the WebAssembly decoder and folds
 load, so there is no second HQ weight file. `PicotoneDecoder` in `../wasm` runs these engines in a dedicated
 module worker (`gpu-worker.js`) when it is created with `backend: 'webgpu'` or `'auto'`; see
 [`../wasm/README.md`](../wasm/README.md). The engines also run on the main thread, as the demo and the parity
-page use them.
+page use them. `new HqHelpers(counts, baseUrl)` with `launch()` starts the HQ helper workers in the background
+(cx2 pages, synthesis; scripts and `pkg-st/` under `baseUrl`), `useTables(modelsUrl, cacheName)` gives the cx2
+workers their tables, and `settled()` resolves once nothing is starting. With `HqWebGpu.helpers` set, each
+decode uses the kinds that are up when it starts; the output is the same bit for bit.
 
 ## Build and run
 
@@ -29,7 +32,8 @@ page use them.
 npm install
 npm run export-weights   # wasm/www/models/encodec_{24,48}khz/: the GPU weights and EnCodec-MIT.txt
 npm run build            # tsc --noEmit, then public/build/ (demo, parity page, kernel page), dist/picotone-webgpu.js
-                         # (library) and dist/gpu-worker.js (copied to ../wasm/www/picotone/gpu-worker.js)
+                         # (library), dist/gpu-worker.js and its HQ helpers dist/cx2-worker.js and
+                         # dist/render-worker.js (all three copied to ../wasm/www/picotone/)
 npm run serve            # serves http://127.0.0.1:8080/ (the demo is index.html)
 npm run test:parity      # makes the references with the exe, then checks SNR and speed in headless Chrome
 ```
@@ -132,14 +136,16 @@ figures are ranges.
 
 | Case | Result |
 |---|---|
-| HQ, stereo 30 s at q5 and q9, through the worker | 33–45× real time |
-| HQ first chunk at the file start / after a seek | 63–78 ms / 82–100 ms at q9, up to about 330 ms at q5 |
+| HQ, stereo 30 s at q5 and q9, through the worker (default helpers: 2 cx2, 2 render) | 41–63× real time |
+| HQ first chunk at the file start / after a seek (default helpers) | 44–73 ms / 72–99 ms at q9, up to about 230 ms at q5 |
+| HQ through the worker with no helpers (`hqWorkers: { cx2: 0, render: 0 }`) | 33–48×; first chunk 62–81 ms / 81–100 ms at q9, up to about 330 ms at q5 |
 | EnCodec 48 kHz stereo, 75 s, through the worker | 32–41× real time |
 | EnCodec first chunk / first chunk after a seek to 37% | 83–89 ms / 124–149 ms |
 | HQ engine on the main thread (parity page) | 40–45× real time; first audio 21–117 ms at the start, 84–288 ms after a seek |
 | HQ network for a 722-row stereo window (kernel test) | about 65–70 ms |
 
-Only the first page is range-decoded before the GPU starts. `npm run test:parity` prints the speeds and first
+Only the first page is range-decoded before the GPU starts. `npm run test:parity -- --hq-workers 0,0` runs
+the parity page without helpers (the default is the GPU worker's). `npm run test:parity` prints the speeds and first
 audio of every case. Loading the HQ engine takes about 500 ms.
 
 Accuracy against the native decoder (SNR, f32 weights; EnCodec f16 gives 58.6–68.7 dB): HQ whole decodes

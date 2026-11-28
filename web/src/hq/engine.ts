@@ -8,6 +8,13 @@
  * post-filter's raw gains) back and pushes it into the module, which returns the samples that became final.
  * Two windows are in flight at a time: the GPU runs one while the CPU turns the previous one into audio.
  *
+ * With {@link HqWebGpu.helpers}, two stages leave this thread: cx2 page workers range-decode the file's pages
+ * ahead (each window's pages go into the module before it is planned), and render workers run each window's
+ * synthesis per coded channel, whose samples go back into the module in window order. The output is the same.
+ * A decode uses the kinds that are ready when it starts. A page a worker hands back (damaged, or held by a
+ * worker that crashed) is decoded here, and so are the renders once no render worker is left. When planning
+ * fails (a damaged page), the windows planned before it are delivered first, with or without helpers.
+ *
  * A decode carries no GPU state from window to window (each window's input holds its context; the module's
  * stream holds the rest), and a window's input, uniforms and commands are written and submitted with no await
  * in between, so decodes running at once interleave window by window.
@@ -16,9 +23,19 @@
 import { type DecodeOptions, type DecodedAudio, type DecodedChunk, type LoadOptions } from '../decoder.js';
 import { ErrorScope, requestDevice, throwScopeErrors } from '../gpu.js';
 import type { GpuDecoder } from '../load.js';
-import { Cx2Reader, PicoError, type WasmChunk, type WasmHqNet, type WasmHqSplitStream, parseHeader } from '../pico.js';
+import {
+  Cx2Reader,
+  PicoError,
+  type WasmChunk,
+  type WasmHqNet,
+  type WasmHqRender,
+  type WasmHqSplitStream,
+  parseHeader,
+} from '../pico.js';
 import { type FetchProgress } from '../weights.js';
+import type { HqHelpers } from './helpers.js';
 import { HqNetwork, MAX_CHANNELS } from './network.js';
+import type { PageJob } from './pages.js';
 import { HEAD_WIDTH, PF_BINS, loadHqWeights } from './weights.js';
 
 /** Frames per window beyond its context (the network holds this plus the context on each side). */
@@ -56,6 +73,8 @@ export interface HqStats {
   readonly gpuWaitMs: number;
   /** Windows run on the GPU. */
   readonly windows: number;
+  /** The WebAssembly memory size of each helper this decode used (cx2 workers first), as last reported. */
+  readonly helperMemoryBytes: readonly number[];
 }
 
 export interface HqDecodedAudio extends DecodedAudio {
@@ -70,9 +89,22 @@ interface InFlight {
   readonly staging: Staging;
   readonly headFloats: number;
   readonly gainFloats: number;
+  readonly frames: number;
+  /** Per coded channel, whether it has the post-filter. */
+  readonly postFilter: readonly boolean[];
+  /** The rendered samples the module takes for this window (`cutFrom..cutTo`), for the render workers. */
+  readonly cut: readonly [number, number];
   readonly promise: Promise<void>;
   /** The window's GPU calls' error scope: checked before its output is used. */
   readonly error: Promise<Error | null>;
+}
+
+/** A window whose synthesis runs in the render workers: per coded channel, its samples once they are back. */
+interface Rendering {
+  readonly promise: Promise<Float32Array[]>;
+  done: boolean;
+  signals: Float32Array[] | null;
+  error: unknown;
 }
 
 function message(e: unknown): string {
@@ -109,6 +141,12 @@ export class HqWebGpu implements GpuDecoder {
   /** Output channels at most (a file is mono or stereo). */
   readonly channels = MAX_CHANNELS;
 
+  /**
+   * Helper workers for the cx2 pages and the synthesis, used by the decodes that start while they are set
+   * (null: both stages run on this thread). Not owned: {@link HqWebGpu.destroy} leaves them running.
+   */
+  helpers: HqHelpers | null = null;
+
   private readonly staging: Staging[] = [];
   private stagingCount = 0;
   private readonly stagingSize: number;
@@ -117,6 +155,8 @@ export class HqWebGpu implements GpuDecoder {
   /** Null once destroyed. */
   private networkRef: HqNetwork | null;
   private netRef: WasmHqNet | null;
+  /** Renders on this thread for decodes whose render workers are gone (made on first use). */
+  private localRender: WasmHqRender | null = null;
 
   private get network(): HqNetwork {
     if (!this.networkRef) throw new PicoError('this HQ engine was destroyed');
@@ -200,6 +240,14 @@ export class HqWebGpu implements GpuDecoder {
     this.networkRef = null;
     this.netRef?.free();
     this.netRef = null;
+    this.localRender?.free();
+    this.localRender = null;
+  }
+
+  /** One coded channel's synthesis on this thread, as a render worker does it. */
+  private renderHere(head: Float32Array, gains: Float32Array | null, from: number, to: number): Float32Array {
+    this.localRender ??= new this.cx2.module.HqRender();
+    return this.localRender.render(head, gains ?? undefined, from, to);
   }
 
   /**
@@ -243,7 +291,17 @@ export class HqWebGpu implements GpuDecoder {
     if (header.model !== this.name) throw new PicoError(`file was encoded with ${header.model}, but this decoder holds ${this.name}`);
     const { stream, layerError } = this.open(file, opts, start);
     opts.onLayer?.(stream.layered, layerError);
+    // The kinds ready now; the others run here for the whole decode.
+    const pagePool = this.helpers?.pages ?? null;
+    const renderPool = this.helpers?.render ?? null;
     const pending: InFlight[] = [];
+    let job: PageJob | null = null;
+    /** Windows rendering in the render workers, oldest first. */
+    const rendering: Rendering[] = [];
+    /** Set once the decode ends: renders that come back later are dropped. */
+    let closed = false;
+    /** An error from a window pushed outside the decode loop (when its render came back), thrown in the loop. */
+    let lateError: unknown = null;
     /** Every window's error scope (each closed before any await; see ErrorScope). */
     const scopes: Promise<Error | null>[] = [];
     try {
@@ -289,11 +347,44 @@ export class HqWebGpu implements GpuDecoder {
           gpuWaitMs += performance.now() - t0;
           // The module copies the views in; they are not used after the unmap.
           const view = new Float32Array(item.staging.buf.getMappedRange(0, (item.headFloats + item.gainFloats) * 4));
+          if (renderPool) {
+            // Each coded channel's head (and gains) copied out of the mapping and transferred to a render worker.
+            const perHead = item.frames * HEAD_WIDTH;
+            const perGain = item.frames * PF_BINS;
+            let k = 0;
+            const parts = item.postFilter.map((filtered, c) => {
+              const head = view.slice(c * perHead, (c + 1) * perHead);
+              const gains = filtered ? view.slice(item.headFloats + k * perGain, item.headFloats + (k + 1) * perGain) : null;
+              if (filtered) k++;
+              const [from, to] = item.cut;
+              return renderPool.render(head, gains, from, to, () => this.renderHere(head, gains, from, to));
+            });
+            const entry: Rendering = { promise: Promise.all(parts), done: false, signals: null, error: null };
+            entry.promise.then(
+              (signals) => {
+                entry.signals = signals;
+                entry.done = true;
+                settleQuiet();
+              },
+              (e: unknown) => {
+                entry.error = e;
+                entry.done = true;
+                settleQuiet();
+              },
+            );
+            rendering.push(entry);
+            return;
+          }
           chunk = stream.push(view.subarray(0, item.headFloats), view.subarray(item.headFloats));
         } finally {
           if (item.staging.buf.mapState === 'mapped') item.staging.buf.unmap();
           this.staging.push(item.staging);
         }
+        report(chunk);
+      };
+
+      /** Reports progress, then the chunk. */
+      const report = (chunk: WasmChunk | undefined): void => {
         // Progress first, so a listener sees the chunk with the progress it completes.
         const total = stream.frameCount;
         const done = stream.framesDone;
@@ -306,18 +397,89 @@ export class HqWebGpu implements GpuDecoder {
         emit(chunk);
       };
 
+      /** Pushes the rendered windows at the head of the queue into the module, in window order. */
+      const settle = (): void => {
+        if (lateError !== null) throw lateError;
+        while (!closed && rendering[0]?.done === true) {
+          const r = rendering.shift() as Rendering;
+          if (r.error !== null) throw r.error;
+          signal?.throwIfAborted();
+          const signals = r.signals as Float32Array[];
+          const flat = new Float32Array(signals.reduce((n, x) => n + x.length, 0));
+          let at = 0;
+          for (const x of signals) {
+            flat.set(x, at);
+            at += x.length;
+          }
+          report(stream.pushSignals(flat));
+        }
+      };
+      /** {@link settle} when a render comes back: an error waits for the loop. */
+      const settleQuiet = (): void => {
+        if (closed) return;
+        try {
+          settle();
+        } catch (e) {
+          lateError ??= e;
+        }
+      };
+      /** Waits until at most `keep` windows are rendering, pushing those that are done. */
+      const drainRendering = async (keep: number): Promise<void> => {
+        while (rendering.length > keep) {
+          await (rendering[0] as Rendering).promise.catch(() => undefined);
+          settle();
+        }
+        settle();
+      };
+      /**
+       * Gives the module pages `[a, b)` from the cx2 workers. While a page is still on its way, the oldest
+       * window in flight is delivered if its output is back first.
+       */
+      const supplyPages = async (pageJob: PageJob, [a = 0, b = 0]: Uint32Array): Promise<void> => {
+        for (let p = a; p < b; p++) {
+          while (!pageJob.ready(p) && pending.length > 0) {
+            const oldest = pending[0] as InFlight;
+            const map = await Promise.race([pageJob.get(p).then(() => false, () => false), oldest.promise.then(() => true, () => true)]);
+            if (map) {
+              await deliver(pending.shift() as InFlight);
+              signal?.throwIfAborted();
+            }
+          }
+          const codes = await pageJob.get(p);
+          signal?.throwIfAborted();
+          // Null: the module decodes the page itself.
+          if (codes !== null) stream.supplyPage(p, codes);
+          pageJob.drop(p);
+        }
+      };
+
       const unit = Math.max(1, stream.unitFrames);
       const pages = (n: number | undefined, fallback: number): number =>
         n === undefined ? fallback : Math.max(1, Math.min(MAX_WINDOW, Math.floor(n) * unit));
       const maxFrames = pages(opts.chunkPages, this.maxFrames);
       let want = Math.min(MAX_WINDOW, Math.max(stream.firstFrames, pages(opts.firstChunkPages, this.firstFrames)));
+      /** Delivers every window planned so far (before an error from planning is thrown). */
+      const flush = async (): Promise<void> => {
+        while (pending.length > 0) await deliver(pending.shift() as InFlight);
+        if (renderPool) await drainRendering(0);
+      };
+      if (pagePool) job = pagePool.openJob(file, stream.layered ? opts.layer : undefined, stream.pagesFor(want)[0] ?? 0, stream.pageCount);
       for (;;) {
         signal?.throwIfAborted();
         if (pending.length >= 2) {
           await deliver(pending.shift() as InFlight);
           signal?.throwIfAborted();
         }
-        const win = stream.next(want);
+        if (renderPool) await drainRendering(1);
+        let win;
+        try {
+          if (job) await supplyPages(job, stream.pagesFor(want));
+          win = stream.next(want);
+        } catch (e) {
+          // A damaged page, say: the windows before it still play, the same with helpers as without.
+          if (!(signal?.aborted ?? false)) await flush().catch(() => undefined);
+          throw e;
+        }
         if (win === undefined) break;
         // From here to the map request every GPU call is synchronous, inside this window's own error scope.
         const scope = ErrorScope.open(this.device);
@@ -325,8 +487,10 @@ export class HqWebGpu implements GpuDecoder {
           let frames: number;
           let tiers: number[];
           let postFilter: boolean[];
+          let cut: [number, number];
           try {
             frames = win.frames;
+            cut = [win.cutFrom, win.cutTo];
             if (win.channels !== coded) throw new PicoError(`a window of ${win.channels} channels in a file of ${coded}`);
             tiers = Array.from(win.codebooks());
             postFilter = Array.from(win.postFilter(), (f) => f !== 0);
@@ -352,7 +516,7 @@ export class HqWebGpu implements GpuDecoder {
             this.staging.push(staging);
             throw e;
           }
-          pending.push({ staging, headFloats, gainFloats, promise, error: scope.close() });
+          pending.push({ staging, headFloats, gainFloats, frames, postFilter, cut, promise, error: scope.close() });
         } finally {
           scopes.push(scope.close());
         }
@@ -364,6 +528,7 @@ export class HqWebGpu implements GpuDecoder {
         signal?.throwIfAborted();
         await deliver(pending.shift() as InFlight);
       }
+      if (renderPool) await drainRendering(0);
       // An abort from the last delivered chunk's callback stops the decode here too.
       signal?.throwIfAborted();
       for (;;) {
@@ -379,9 +544,20 @@ export class HqWebGpu implements GpuDecoder {
         length,
         channels: out,
         loop: stream.isLoop,
-        stats: { layered: stream.layered, layerError, cx2Ms: stream.cx2Ms, postMs: stream.postMs, gpuWaitMs, windows },
+        stats: {
+          layered: stream.layered,
+          layerError,
+          cx2Ms: stream.cx2Ms,
+          postMs: stream.postMs,
+          gpuWaitMs,
+          windows,
+          helperMemoryBytes: [...(pagePool?.memoryBytes ?? []), ...(renderPool?.memoryBytes ?? [])],
+        },
       };
     } finally {
+      // The cx2 workers drop this decode's remaining pages; renders still out are ignored when they come back.
+      job?.cancel();
+      closed = true;
       // Nothing mapped or pending is left behind, also after an error or an abort.
       for (const p of pending) {
         await p.promise.catch(() => undefined);

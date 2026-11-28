@@ -2,9 +2,11 @@
 //
 // Usage: node tools/test-parity.mjs [--dir <test dir>] [--chrome <path>] [--headful] [--only a,b]
 //                                   [--timeout-min 30] [--case-timeout-s 300] [--allow-software] [--samples]
+//                                   [--hq-workers <cx2>,<render>]
 // Needs the outputs of tools/make-refs.mjs and a build (npm run build). `--only` keeps the cases whose name
 // contains any of the comma-separated words. `--samples` is for cases from the samples folder (make-refs
-// must have been run with it too: cases.json holds what it made).
+// must have been run with it too: cases.json holds what it made). `--hq-workers` sets the HQ helper workers
+// (cx2 page workers, render workers; default as in the GPU worker, `0,0` for none).
 // Takes the lock (tools/lock.mjs). One page.evaluate per case and weight type; a case that takes longer than
 // --case-timeout-s closes its page and fails. The whole run is stopped after --timeout-min (exit 3).
 // Fails (exit 1) when an f32 case, raw reference, seek or window is under its gate, or when the adapter is a
@@ -29,6 +31,12 @@ const only = opt('--only', '')
   .split(',')
   .filter(Boolean);
 const allowSoftware = args.includes('--allow-software');
+const hqWorkersArg = opt('--hq-workers', null);
+const hqWorkers = hqWorkersArg === null ? null : (([cx2, render]) => ({ cx2, render }))(hqWorkersArg.split(',').map(Number));
+if (hqWorkers !== null && ![hqWorkers.cx2, hqWorkers.render].every((n) => Number.isInteger(n) && n >= 0)) {
+  console.error(`--hq-workers takes <cx2>,<render>, not ${hqWorkersArg}`);
+  process.exit(2);
+}
 /** f32 gate for EnCodec whole decodes: every baseline f32 case measured >= 118.8 dB, so the plan's 96 dB applies. */
 const THRESHOLD_DB = 96;
 /** Gate for HQ, raw references, seeks against a reference and windows. */
@@ -82,6 +90,11 @@ await withLock(async () => {
     page.on('pageerror', (e) => console.log(`[page error] ${e.message}`));
     await page.goto(`http://127.0.0.1:${port}/test/parity.html`);
     await page.waitForFunction(() => typeof window.runCase === 'function', { timeout: 30000 });
+    const helpers = await page.evaluate((c) => window.useHqWorkers(c), hqWorkers);
+    console.log(helpers.summary);
+    if (hqWorkers !== null && (helpers.cx2 !== hqWorkers.cx2 || helpers.render !== hqWorkers.render)) {
+      throw new Error(`asked for ${hqWorkers.cx2} cx2 and ${hqWorkers.render} render workers, got ${helpers.cx2} and ${helpers.render}`);
+    }
     return page;
   }
 

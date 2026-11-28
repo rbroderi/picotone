@@ -8,6 +8,12 @@
  * the cx2 tables. Model files come through Cache Storage (`wasm/ts/cache.ts`) in the same bucket and under
  * the same URLs as the WebAssembly worker's.
  *
+ * Once it has answered init it starts the HQ helper workers in the background (`hqWorkers` in the init
+ * request; see `hq/helpers.ts`): cx2 page workers and render workers, each with its own single-threaded
+ * module. Nothing waits for them: a decode uses the kinds ready when it starts. They are this worker's
+ * children, so they end with it (dispose, failover). Each change is posted as a `build` message:
+ * `build.hqWorkers` says how many are in use, `build.reason` what is starting and why fewer than asked.
+ *
  * Started as a module worker: `new Worker(url, { type: 'module' })`.
  */
 
@@ -25,7 +31,8 @@ import type {
   Response as Reply,
 } from '../../wasm/ts/protocol.js';
 import { requestDevice } from './gpu.js';
-import type { HqDecodeOptions, HqDecodedAudio } from './hq/engine.js';
+import { type HqDecodeOptions, type HqDecodedAudio, HqWebGpu } from './hq/engine.js';
+import { type HqHelperFault, HqHelpers } from './hq/helpers.js';
 import { type GpuDecoder, loadDecoder } from './load.js';
 import { Cx2Reader } from './pico.js';
 import type { DecodedChunk } from './decoder.js';
@@ -56,8 +63,11 @@ interface Runtime {
   readonly device: GPUDevice;
   /** Rejects with a `device-lost` error once the device is lost (never resolves). */
   readonly lost: Promise<never>;
+  /** The build without its HQ helpers (see {@link buildOf}). */
   readonly build: BuildInfo;
   readonly baseUrl: string;
+  /** The HQ helper workers (started after init; none in use when off, still starting or failed). */
+  readonly helpers: HqHelpers;
 }
 
 interface Engine {
@@ -168,7 +178,15 @@ async function start(request: InitRequest): Promise<Runtime> {
   }
   // A device can arrive already lost (a GPU process crash, say): then WebGPU is unavailable, not lost later.
   const early = await Promise.race([device.lost, new Promise<null>((resolve) => setTimeout(() => resolve(null), LOST_RACE_MS))]);
-  if (early !== null) throw unavailable(`the device was lost as soon as it was created (${early.message || early.reason || 'unknown reason'})`);
+  if (early !== null) {
+    throw unavailable(`the device was lost as soon as it was created (${early.message || early.reason || 'unknown reason'})`);
+  }
+  const faults: HqHelperFault[] = [];
+  if (fault?.kind === 'helper-no-start') faults.push({ helper: fault.helper, stall: true });
+  if (fault?.kind === 'helper-crash') faults.push({ helper: fault.helper, crashAfter: fault.after });
+  if (fault?.kind === 'helper-tables-fail') faults.push({ helper: 'cx2', failTables: fault.times });
+  // Only counted here: they start once init is answered (see handle).
+  const helpers = new HqHelpers(request.hqWorkers, request.baseUrl, faults);
   // Wired once, for the worker's one device: running decodes and loads stop, later ones fail.
   const lostPromise = device.lost.then((why): never => {
     markLost(why.message || why.reason || 'unknown reason');
@@ -180,17 +198,24 @@ async function start(request: InitRequest): Promise<Runtime> {
     device,
     lost: lostPromise,
     baseUrl: request.baseUrl,
+    helpers,
     build: {
       backend: 'webgpu',
       gpu: name,
       kind: 'single',
       relaxedSimd: false,
       threads: 1,
+      hqWorkers: { cx2: 0, render: 0 },
       crossOriginIsolated: scope.crossOriginIsolated === true,
       isSecureContext: secure,
       reason: `WebGPU on ${name}: the networks on the GPU, everything else in single-threaded WebAssembly`,
     },
   };
+}
+
+/** The build as it stands: the runtime's with the HQ helpers in use now. */
+function buildOf(rt: Runtime): BuildInfo {
+  return { ...rt.build, hqWorkers: rt.helpers.counts, reason: `${rt.build.reason}; ${rt.helpers.summary}` };
 }
 
 async function ready(): Promise<Runtime> {
@@ -223,6 +248,7 @@ async function build(request: LoadRequest, rt: Runtime, dtype: 'f32' | 'f16'): P
     const manifest = (await (await fetch(new URL('cx2-tables.json', request.modelsUrl).href)).json()) as TableManifest;
     const tables = manifest.tables.filter((t) => t.model === request.model).map((t) => t.hash);
     if (tables.length === 0) throw new Error(`cx2-tables.json lists no table for ${request.model}`);
+    if (decoder instanceof HqWebGpu) decoder.helpers = rt.helpers;
     return {
       decoder,
       cx2,
@@ -244,6 +270,10 @@ async function load(request: LoadRequest): Promise<void> {
   const modelsUrl = request.modelsUrl.endsWith('/') ? request.modelsUrl : `${request.modelsUrl}/`;
   routes.set(modelsUrl, request.cacheName);
   const dtype = request.dtype ?? 'f32';
+  // The cx2 workers load the same tables (through the same bucket) in the background, beside the weights, so
+  // that is done before the first decode; until they hold them, cx2 runs here. Every dac44 load asks, so a
+  // failed table load is tried again.
+  if (request.model === 'dac44') rt.helpers.useTables(modelsUrl, request.cacheName);
   const before = { ...fetchCount };
   let pending = engines.get(request.model);
   // A model this worker already holds (or is loading) is not fetched again, as in the WebAssembly worker.
@@ -420,6 +450,7 @@ async function decode(request: DecodeRequest): Promise<void> {
         networkMs: decodeMs - cx2Ms,
         firstChunkMemoryBytes,
         memoryBytes: engine.memory?.buffer.byteLength ?? 0,
+        helperMemoryBytes: hqStats?.helperMemoryBytes ?? [],
         layered: hqStats?.layered ?? false,
         layerError: hqStats?.layerError ?? layerError,
         backend: 'webgpu',
@@ -443,9 +474,15 @@ async function decode(request: DecodeRequest): Promise<void> {
 async function handle(request: Request): Promise<void> {
   switch (request.type) {
     case 'init': {
+      const first = runtime === null;
       runtime ??= start(request);
-      const { build } = await runtime;
-      post({ type: 'ready', id: request.id, build });
+      const rt = await runtime;
+      post({ type: 'ready', id: request.id, build: buildOf(rt) });
+      if (first) {
+        // After `ready`, so init never waits for them; each change reaches the client as a build update.
+        rt.helpers.onChange = () => post({ type: 'build', id: 0, build: buildOf(rt) });
+        rt.helpers.launch();
+      }
       return;
     }
     case 'load':
