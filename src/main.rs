@@ -84,6 +84,35 @@ enum Command {
         /// Input .pico file.
         input: PathBuf,
     },
+    /// HQ: merge a base .pico and its .picol layer into one .pico of all the codebooks
+    /// (a q9 base with a layer to q16 gives a q16 file), as an encode with that many would write.
+    Merge {
+        /// The base .pico file.
+        input: PathBuf,
+        /// Output .pico file.
+        output: PathBuf,
+        /// The layer (default: INPUT with the extension .picol).
+        #[arg(long)]
+        layer: Option<PathBuf>,
+        /// cx2 table (default: the one the header names, from the tables directory).
+        #[arg(long)]
+        table: Option<PathBuf>,
+    },
+    /// HQ: split a .pico into a base with fewer codebooks and the .picol layer that restores
+    /// the rest (a q16 file with --codebooks 9 gives a q9 base and a layer to q16): the reverse
+    /// of merge. Not for parametric stereo files.
+    SplitLayer {
+        /// Input .pico file.
+        input: PathBuf,
+        /// Output base .pico file; the layer is written next to it with the extension .picol.
+        output: PathBuf,
+        /// Codebooks per channel of the base (fewer than the input's).
+        #[arg(long)]
+        codebooks: usize,
+        /// cx2 table (default: the one the header names, from the tables directory).
+        #[arg(long)]
+        table: Option<PathBuf>,
+    },
     /// Tools for building and checking cx2 tables and for tests.
     #[command(subcommand)]
     Dev(dev::DevCommand),
@@ -189,6 +218,12 @@ struct EncodeOptions {
     /// (default: the same as `--layer-codebooks`).
     #[arg(long)]
     layer_side_codebooks: Option<usize>,
+    /// HQ: also write base-only files with fewer codebooks, cut from the same encode:
+    /// `--split-codebooks 3,5` writes `song_q3.pico` and `song_q5.pico` next to `song.pico`
+    /// (each value 1 to one less than `--codebooks`). They keep the main file's stereo layout
+    /// and tags, and each plays alone.
+    #[arg(long, value_delimiter = ',', value_name = "N,...")]
+    split_codebooks: Vec<usize>,
     /// HQ parametric stereo: parameter bands, 20 (default) or 10 (about half the rate).
     #[arg(long)]
     ps_bands: Option<usize>,
@@ -343,6 +378,19 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Command::Info { .. }
+        | Command::Merge { .. }
+        | Command::SplitLayer { .. }
+        | Command::Dev(_) => tools(&cli.command, &tables())?,
+    }
+    Ok(())
+}
+
+/// The commands that work on coded files and tables, with no network:
+/// `info`, `merge` and `split-layer` (an HQ file's base and layer, on the
+/// codes), and `dev`.
+fn tools(command: &Command, tables: &Path) -> Result<()> {
+    match command {
         Command::Info { input } => {
             let bytes =
                 std::fs::read(input).with_context(|| format!("reading {}", input.display()))?;
@@ -359,10 +407,23 @@ fn main() -> Result<()> {
                 }
                 Codec::Encodec(_) => print_info(&Stream::parse(&bytes)?, bytes.len())?,
             }
+            Ok(())
         }
-        Command::Dev(command) => dev::run(command, &tables())?,
+        Command::Merge {
+            input,
+            output,
+            layer,
+            table,
+        } => hq::merge(input, output, layer.as_deref(), tables, table.as_deref()),
+        Command::SplitLayer {
+            input,
+            output,
+            codebooks,
+            table,
+        } => hq::split_layer(input, output, *codebooks, tables, table.as_deref()),
+        Command::Dev(command) => dev::run(command, tables),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Writes an encoded file, and an HQ file's layer next to it.
@@ -392,7 +453,28 @@ fn write_encoded(output: &Path, encoded: &encode::Encoded) -> Result<()> {
             layer_file.display()
         );
     }
+    for (k, split) in &encoded.splits {
+        let path = split_path(output, *k);
+        std::fs::write(&path, split).with_context(|| format!("writing {}", path.display()))?;
+        eprintln!(
+            "wrote {} ({} bytes, {:.2} kbps; {k} codebooks)",
+            path.display(),
+            split.len(),
+            kbps(split.len(), encoded.seconds)
+        );
+    }
     Ok(())
+}
+
+/// Where `--split-codebooks` writes the `k`-codebook file: `song.pico` -> `song_q3.pico`.
+fn split_path(output: &Path, k: usize) -> PathBuf {
+    let stem = output
+        .file_stem()
+        .map_or_else(Default::default, |s| s.to_string_lossy());
+    let ext = output
+        .extension()
+        .map_or_else(|| "pico".into(), |e| e.to_string_lossy());
+    output.with_file_name(format!("{stem}_q{k}.{ext}"))
 }
 
 fn print_info(stream: &Stream, size: usize) -> Result<()> {
@@ -467,6 +549,7 @@ impl EncodeOptions {
             side_codebooks: self.side_codebooks,
             layer_codebooks: self.layer_codebooks,
             layer_side_codebooks: self.layer_side_codebooks,
+            split_codebooks: self.split_codebooks.clone(),
             ps_bands: self.ps_bands,
             ps_frames: self.ps_frames,
             stride: self.stride,

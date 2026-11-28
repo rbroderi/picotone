@@ -100,6 +100,9 @@ pub(super) struct Settings<'a> {
     pub(super) layer_codebooks: Option<usize>,
     /// The layer's side codebooks (mid/side, or a parametric base's layer).
     pub(super) layer_side_codebooks: Option<usize>,
+    /// Also return base-only streams with each of these codebook counts per
+    /// channel (fewer than `codebooks`), cut from the same codes.
+    pub(super) split_codebooks: &'a [usize],
 }
 
 /// An encoded HQ file: the stream, and its enhancement layer when asked for;
@@ -110,6 +113,8 @@ pub(super) struct Encoded {
     pub(super) bytes: Vec<u8>,
     pub(super) layer: Option<Vec<u8>>,
     pub(super) codes: Option<Codes>,
+    /// The `split_codebooks` streams: (codebooks, file bytes).
+    pub(super) splits: Vec<(usize, Vec<u8>)>,
 }
 
 /// The combined layout and codebooks of the layer `s` asks for over a base
@@ -349,6 +354,7 @@ pub(super) fn encode(
         layer.is_none() || !s.codes_only,
         "--dump-codes writes no layer"
     );
+    check_splits(s)?;
     let mut info = DacInfo {
         codebook_hash: encoder.codebook_hash(),
         table_hash: s.table.hash(),
@@ -385,6 +391,7 @@ pub(super) fn encode(
             bytes: Vec::new(),
             layer: None,
             codes: Some(codes),
+            splits: Vec::new(),
         });
     }
     report_parameters(layout, &parameters, info.audio_length, log);
@@ -401,19 +408,11 @@ pub(super) fn encode(
         )?),
         _ => None,
     };
+    let splits = write_splits(&info, s, &codes, &parameters)?;
     let cx2_seconds = coding.elapsed().as_secs_f64();
     log(&format!(
-        "encoded HQ ({}, {} codebooks{}{}) in {:.2} s (cx2 {:.2} s)",
-        layout.name(),
-        join_books(&codebooks),
-        layer
-            .as_ref()
-            .map_or_else(String::new, |(l, books)| format!(
-                "; layer to {}, {}",
-                l.name(),
-                join_books(books)
-            )),
-        if s.looped { ", loop" } else { "" },
+        "encoded HQ ({}) in {:.2} s (cx2 {:.2} s)",
+        describe(layout, &codebooks, layer.as_ref(), s),
         start.elapsed().as_secs_f64(),
         cx2_seconds
     ));
@@ -422,7 +421,89 @@ pub(super) fn encode(
         bytes,
         layer: layer_bytes,
         codes: None,
+        splits,
     })
+}
+
+/// The encode's layout and codebooks for the log: `mid/side, 9+9 codebooks;
+/// layer to mid/side, 16+16; split to 3+5`.
+fn describe(
+    layout: ChannelLayout,
+    codebooks: &[usize],
+    layer: Option<&(ChannelLayout, Vec<usize>)>,
+    s: &Settings<'_>,
+) -> String {
+    let mut parts = vec![format!(
+        "{}, {} codebooks",
+        layout.name(),
+        join_books(codebooks)
+    )];
+    if let Some((l, books)) = layer {
+        parts.push(format!("layer to {}, {}", l.name(), join_books(books)));
+    }
+    if !s.split_codebooks.is_empty() {
+        parts.push(format!("split to {}", join_books(s.split_codebooks)));
+    }
+    let out = parts.join("; ");
+    if s.looped { out + ", loop" } else { out }
+}
+
+/// Checks `--split-codebooks` against the base's codebooks.
+fn check_splits(s: &Settings<'_>) -> Result<()> {
+    ensure!(
+        s.split_codebooks.is_empty() || !s.codes_only,
+        "--dump-codes writes no split files"
+    );
+    for &k in s.split_codebooks {
+        ensure!(
+            (1..s.codebooks).contains(&k),
+            "--split-codebooks {k}: each split needs 1 to {} codebooks (fewer than --codebooks {})",
+            s.codebooks - 1,
+            s.codebooks
+        );
+    }
+    Ok(())
+}
+
+/// The `--split-codebooks` streams: the base with fewer codebooks, with the
+/// same layout, tags and stereo parameters, each channel's first codes (an
+/// RVQ's first k codes do not depend on the later ones, so this is what
+/// coding k codebooks gives).
+fn write_splits(
+    info: &DacInfo,
+    s: &Settings<'_>,
+    codes: &[Vec<u16>],
+    parameters: &[Vec<u8>],
+) -> Result<Vec<(usize, Vec<u8>)>> {
+    s.split_codebooks
+        .iter()
+        .map(|&k| {
+            let books: Vec<usize> = info.codebooks.iter().map(|&b| b.min(k)).collect();
+            let split_info = DacInfo {
+                codebooks: books.clone(),
+                ..info.clone()
+            };
+            let split_codes = cut_codes(codes, &info.codebooks, &books);
+            Ok((
+                k,
+                pico::write_dac_parametric(&split_info, s.table, &split_codes, parameters)?,
+            ))
+        })
+        .collect()
+}
+
+/// Each channel's codes `[frame][from]` cut to their first `to` codebooks.
+fn cut_codes(codes: &[Vec<u16>], from: &[usize], to: &[usize]) -> Codes {
+    codes
+        .iter()
+        .zip(from)
+        .zip(to)
+        .map(|((c, &n), &k)| {
+            c.chunks(n)
+                .flat_map(|frame| frame[..k].iter().copied())
+                .collect()
+        })
+        .collect()
 }
 
 /// The base's codes of each coded channel, and with a layer the combined
@@ -441,16 +522,7 @@ fn all_codes(
         return Ok((codes, None));
     };
     let all = encode_signals(encoder, &coded_signals(channels, *combined), books)?;
-    let base = all
-        .iter()
-        .zip(books)
-        .zip(codebooks)
-        .map(|((c, &n), &b)| {
-            c.chunks(n)
-                .flat_map(|frame| frame[..b].iter().copied())
-                .collect()
-        })
-        .collect();
+    let base = cut_codes(&all, books, codebooks);
     Ok((base, Some(all)))
 }
 
@@ -574,4 +646,21 @@ fn pick(
         start.elapsed().as_secs_f64()
     ));
     Ok(layout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cut_codes;
+
+    #[test]
+    fn cut_codes_keeps_each_frames_first_codebooks() {
+        // Two channels, 3 frames: channel 0 with 4 codebooks, channel 1 with 2.
+        let codes = vec![
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            vec![20, 21, 22, 23, 24, 25],
+        ];
+        let cut = cut_codes(&codes, &[4, 2], &[2, 1]);
+        assert_eq!(cut, vec![vec![1, 2, 5, 6, 9, 10], vec![20, 22, 24]]);
+        assert_eq!(cut_codes(&codes, &[4, 2], &[4, 2]), codes);
+    }
 }

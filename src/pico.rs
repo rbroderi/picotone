@@ -28,7 +28,7 @@ mod dac;
 
 pub use dac::{
     ChannelLayout, DEFAULT_LAYER_GROUP, DEFAULT_PAGE_FRAMES, DacInfo, DacStream, layer_bases,
-    write_dac, write_dac_layer, write_dac_parametric,
+    merge_layer, split_layer, write_dac, write_dac_layer, write_dac_parametric,
 };
 
 use std::ops::Range;

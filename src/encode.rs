@@ -146,6 +146,9 @@ pub struct Options {
     /// HQ layer of a mid/side or parametric file: the side's codebooks with
     /// the layer (default: `layer_codebooks`).
     pub layer_side_codebooks: Option<usize>,
+    /// HQ: also code base-only files with each of these codebook counts per
+    /// channel (each fewer than `codebooks`), cut from the same encode.
+    pub split_codebooks: Vec<usize>,
     /// HQ parametric stereo: parameter bands, 20 (default) or 10.
     pub ps_bands: Option<usize>,
     /// HQ parametric stereo: frames per parameter set, 1, 2, 4, 8 (default)
@@ -275,6 +278,7 @@ impl Options {
             "side-codebooks" => self.side_codebooks = number(key, value)?,
             "layer-codebooks" => self.layer_codebooks = number(key, value)?,
             "layer-side-codebooks" => self.layer_side_codebooks = number(key, value)?,
+            "split-codebooks" => self.split_codebooks = number_list(key, value)?,
             "ps-bands" => self.ps_bands = number(key, value)?,
             "ps-frames" => self.ps_frames = number(key, value)?,
             "stride" => self.stride = number(key, value)?,
@@ -293,6 +297,18 @@ impl Options {
         self.tags.push(tag.to_owned());
         Ok(())
     }
+}
+
+/// A comma-separated list of numbers (`--split-codebooks 3,5`).
+fn number_list(key: &str, value: &str) -> Result<Vec<usize>> {
+    value
+        .split(',')
+        .map(|v| {
+            v.trim()
+                .parse()
+                .with_context(|| format!("--{key} {value}: not a list of numbers"))
+        })
+        .collect()
 }
 
 /// Checks that a comment is `KEY=value`.
@@ -371,9 +387,10 @@ fn plan(options: &Options, input_channels: usize) -> Result<Plan> {
                     && options.ps_bands.is_none()
                     && options.ps_frames.is_none()
                     && options.layer_codebooks.is_none()
-                    && options.layer_side_codebooks.is_none(),
-                "--stereo, --side-codebooks, --ps-bands, --ps-frames and the --layer options are \
-                 for the HQ model"
+                    && options.layer_side_codebooks.is_none()
+                    && options.split_codebooks.is_empty(),
+                "--stereo, --side-codebooks, --ps-bands, --ps-frames, the --layer options and \
+                 --split-codebooks are for the HQ model"
             );
         }
     }
@@ -573,6 +590,9 @@ pub struct Encoded {
     /// The HQ `.picol` enhancement layer, when [`Options::layer_codebooks`]
     /// asked for one.
     pub layer: Option<Vec<u8>>,
+    /// The HQ base-only files [`Options::split_codebooks`] asked for:
+    /// (codebooks per channel, file bytes).
+    pub splits: Vec<(usize, Vec<u8>)>,
     /// With [`Options::codes_only`], each coded channel's HQ codes,
     /// `[frame][codebook]`.
     pub codes: Option<Vec<Vec<u16>>>,
@@ -663,6 +683,7 @@ pub fn encode(
         bytes,
         layer: None,
         codes: None,
+        splits: Vec::new(),
         seconds,
     })
 }
@@ -700,12 +721,14 @@ fn encode_hq(
         codes_only: options.codes_only,
         layer_codebooks: options.layer_codebooks,
         layer_side_codebooks: options.layer_side_codebooks,
+        split_codebooks: &options.split_codebooks,
     };
     let hq::Encoded {
         info,
         bytes,
         layer,
         codes,
+        splits,
     } = hq::encode(models, source, &settings, log)?;
     let seconds = crate::config::to_f64(info.playable_samples()) / f64::from(dac::SAMPLE_RATE);
     Ok(Encoded {
@@ -713,6 +736,7 @@ fn encode_hq(
         bytes,
         layer,
         codes,
+        splits,
         seconds,
     })
 }
