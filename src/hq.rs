@@ -82,7 +82,14 @@ pub(crate) fn attach_layer(stream: &mut DacStream, input: &Path, use_layer: bool
 
 /// Decodes an HQ stream to audio, trimmed for playback, through the same
 /// [`HqStream`] as the WebAssembly decoder.
-pub(crate) fn decode(weights: &Path, table: &HqModel, stream: DacStream) -> Result<Audio> {
+///
+/// `declicked` is false only for measurements.
+pub(crate) fn decode(
+    weights: &Path,
+    table: &HqModel,
+    stream: DacStream,
+    declicked: bool,
+) -> Result<Audio> {
     let decoder = load_decoder(weights, &mut |m| eprintln!("{m}"))?;
     let start = Instant::now();
     let tier = stream.info.codebooks.iter().copied().max().unwrap_or(0);
@@ -91,7 +98,7 @@ pub(crate) fn decode(weights: &Path, table: &HqModel, stream: DacStream) -> Resu
     stream.fetch(usize::MAX)?;
     let cx2_seconds = start.elapsed().as_secs_f64();
     let mut out = stream.decode_rest()?;
-    if declick::applies(tier) {
+    if declicked && declick::applies(tier) {
         out = declick::declick(&out, pre_skip, pre_skip)?;
     }
     let audio = Audio::from_seq(&out, dac::SAMPLE_RATE);

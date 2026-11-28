@@ -1,6 +1,7 @@
 // Minimal static file server for the demo.
 // Usage: node tools/serve.mjs [--port 8080] [--host 127.0.0.1] [--data <dir>]
-// Serves web/ at /, and optionally <dir> at /test-data/.
+// Serves web/ at /, ../wasm/www/picotone at /picotone/ (the WebAssembly packages), ../wasm/www/models at
+// /models/ (the weights and cx2 tables), and optionally <dir> at /test-data/.
 
 import { createServer } from 'node:http';
 import { createReadStream, statSync } from 'node:fs';
@@ -25,7 +26,13 @@ const MIME = {
 
 export function startServer({ port = 8080, host = '127.0.0.1', root, dataDir } = {}) {
   const webRoot = resolve(root ?? join(dirname(fileURLToPath(import.meta.url)), '..'));
-  const mounts = [['/test-data/', dataDir ? resolve(dataDir) : null], ['/', webRoot]];
+  const www = resolve(webRoot, '..', 'wasm', 'www');
+  const mounts = [
+    ['/test-data/', dataDir ? resolve(dataDir) : null],
+    ['/picotone/', join(www, 'picotone')],
+    ['/models/', join(www, 'models')],
+    ['/', webRoot],
+  ];
   const server = createServer((req, res) => {
     let path;
     try {

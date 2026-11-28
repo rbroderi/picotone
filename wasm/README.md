@@ -29,6 +29,40 @@ The cx2 decode is integer-only and identical in every build: relaxed SIMD touche
 kernels, and the coder's SIMD dispatch (`pulp`) takes its portable path on WebAssembly. The codes are bit-exact
 with the native decoder.
 
+## Backends
+
+`PicotoneDecoder.create({ backend })` picks where the networks run. The protocol, `decode`, `play`,
+`decodeToAudioBuffer`, `startSample`, `layer` and loops are the same for every backend.
+
+| `backend` | Behaviour |
+|---|---|
+| `'wasm'` (default) | The WebAssembly worker above. It works on plain HTTP and is the closest to the native decoder. |
+| `'webgpu'` | `gpu-worker.js`, a module worker: the networks run on the GPU, the rest in WebAssembly (for EnCodec, the limiter and trimmer are TypeScript ports). It needs a secure context and a hardware adapter; otherwise `create` rejects with code `webgpu-unavailable`. A lost device fails the running and later decodes with code `device-lost`. |
+| `'auto'` | Tries the GPU worker and uses the WebAssembly one if that cannot start (no secure context, no `navigator.gpu` in the worker, no adapter, a software adapter, `requestDevice` failing, or no answer within 10 s). |
+
+`'wasm'` is the default; `'webgpu'` and `'auto'` are opt-in. `decoder.build.backend` says which backend runs
+and `decoder.build.reason` why.
+
+With `'auto'`, a lost GPU device switches the decoder to WebAssembly for good. It ends the GPU worker, starts the
+WebAssembly one, reloads the models that were loaded, and continues each running decode from its first
+undelivered sample, so `onChunk`, the result and `play()` go on without a gap or a repeat (112–125 dB around the
+switch in the tests). `onBackendChange(build)` is called once with the new build. For this the decoder keeps a
+copy of each file and layer while it decodes on the GPU. A continued decode's `stats` come from the
+WebAssembly part. A GPU failure that is not a device loss is reported about 100 ms late. The HQ weight file and
+the tables are shared by both backends (same URLs, same Cache Storage bucket). The GPU worker always loads
+`pkg-st/`, so the switch may also fetch the WebAssembly build the WebAssembly worker picks (`pkg-mt` or
+`pkg-st-fma`), and the EnCodec weights if those models are used.
+
+On the GPU backend, HQ runs the Vocos network and post-filter on the GPU and the rest of the player
+(cx2, spectrum, declicker, limiter, seeks, `.picol`) in WebAssembly; EnCodec runs on the GPU with its
+overlap-add. See [`../web/README.md`](../web/README.md) for the split, the accuracy and the speeds.
+`loadModel(name, { dtype })` takes `dtype: 'f16'` for the GPU's EnCodec weights; HQ and the `wasm` backend take
+f32 only. `chunkSegments` and `firstChunkSegments` count HQ pages on the GPU backend and have no effect on GPU
+EnCodec, which reports progress in seconds.
+
+An aborted decode (`signal`, or `dispose()`) rejects at once, with a `PicotoneError` of code `cancelled` (or
+`disposed`), for every backend.
+
 ## Build
 
 Prerequisites (one-off):
@@ -64,7 +98,9 @@ www/index.html, demo.js            demo page
 www/picotone/picotone.js (.d.ts)   main-thread API (compiled from ts/picotone.ts)
 www/picotone/pico-header.js        the .pico header reader (no worker needed)
 www/picotone/protocol.js (.d.ts)   message types
-www/picotone/worker.js             the dedicated decoder worker
+www/picotone/worker.js             the dedicated decoder worker (backend 'wasm')
+www/picotone/gpu-worker.js         the module worker of backend 'webgpu' (built by web/tools/build.mjs)
+www/picotone/cache.js              the Cache Storage helper both workers share
 www/picotone/pkg-st/               single-threaded wasm-bindgen output
 www/picotone/pkg-st-fma/           the same with relaxed SIMD
 www/picotone/pkg-mt/               threaded wasm-bindgen output (+ rayon worker snippet)
@@ -73,6 +109,10 @@ www/models/dac44_vocos.NOTICE.txt, .credits.jsonl, DAC-MIT.txt   its notice, tra
                                    licence (must travel with it)
 www/models/encodec_{24,48}khz.{json,safetensors}   EnCodec decoder-only weights (63.4 MB, 46.6 MB)
 www/models/EnCodec-MIT.txt         the EnCodec weights' licence (must travel with them)
+www/models/encodec_{24,48}khz/     the GPU's EnCodec weights (manifest.json, weights-f32.bin, weights-f16.bin,
+                                   EnCodec-MIT.txt, which must travel with them); written by web's
+                                   `npm run export-weights`; only the webgpu backend loads them. HQ on the GPU
+                                   reads dac44_vocos.safetensors above.
 www/models/cx2_*.ecxm              the default cx2 table of each model: cx2_dac44 (8.7 MB),
                                    cx2_encodec_48khz_net2_v5 (7.4 MB), cx2_encodec_24khz_v5 (12.5 MB)
 www/models/cx2-tables.json         { tables: [{ file, model, hash }] }; the worker loads these
@@ -104,7 +144,11 @@ stereo at q1 to q9, a loop and a streamed write), then writes a float reference 
 `decode --float`. It decodes every file in headless Chrome with every build (served with and without
 isolation), checks SNR ≥ 100 dB against the reference, seeks into five files at 37% and 81% and checks those
 decodes against the reference too, and prints speed, time to first audio, underruns, wasm memory and the
-loop-seam measurement. Env: `PICOTONE_EXE`, `PICOTONE_TEST_DIR`, `PICOTONE_TEST_THREADS` (threaded pool size),
+loop-seam measurement. `node test/run.mjs --variant webgpu` runs the GPU backend through `gpu-worker.js`
+(build it first with `node ../web/tools/build.mjs`) with the HQ and EnCodec cases, seeks, cancels and decodes
+that overlap in time, at SNR >= 96 dB; `--variant auto` tests `'auto'` with injected faults (no adapter, device
+loss mid-decode, two decodes, a cancel during the switch, loss after the last chunk, a seek, a `.picol` layer,
+a loop). The default run does not touch the GPU. Env: `PICOTONE_EXE`, `PICOTONE_TEST_DIR`, `PICOTONE_TEST_THREADS` (threaded pool size),
 `PICOTONE_LISTEN_DIR` (adds two 120 s music clips). `cargo test --release` (with
 `CARGO_TARGET_DIR=target/native`) checks natively that the chunked stream, every seek and the codes-only paths
 are bit-identical to a whole-file decode.
@@ -116,6 +160,12 @@ Measured on a 16-thread desktop in Chrome:
   and above. 113–117 dB SNR against the native decoder, seeks included.
 - **EnCodec**, 120 s 48 kHz stereo at music12: threaded (8 threads) about 12× real time, single-threaded 6.0×
   with relaxed SIMD and 5.1× without; first audio after 0.2–0.3 s.
+- **WebGPU backend**, on an AMD Radeon 780M iGPU in headless Chrome on Windows, f32 (the default dtype; speed
+  varies by about 20% between runs): EnCodec 48 kHz stereo, 75 s, 32–41× real time, first chunk 83–89 ms, first
+  chunk after a seek to 37% 124–149 ms; HQ stereo 30 s at q5 and q9 33–45×, first chunk 63–78 ms, after a seek
+  82–100 ms at q9 and up to about 330 ms at q5; HQ and EnCodec at >= 96 dB (HQ 114.3–117.7 dB, EnCodec
+  118.8–126.4 dB; EnCodec f16 58.6–68.7 dB); decodes that overlap in time agree at >= 116.9 dB. The cancel test (20 runs) sees no chunk
+  posted after the worker has handled the cancel.
 
 `node test/memory.mjs` prints each network's peak wasm memory: for HQ at q9, 101 MiB stereo and 94 MiB mono
 single-threaded, 203 / 159 MiB threaded (see [`INTEGRATION-gaim.md`](INTEGRATION-gaim.md) §5).
@@ -159,8 +209,10 @@ All URLs (worker, the builds, models, tables) derive from `baseUrl`; `modelsUrl`
 Model files and tables are cached in Cache Storage (`cacheName`, default `picotone-models-v1`) when the context
 is secure, and left to the HTTP cache otherwise.
 
-For other decoders (the WebGPU one), the module also exports `readCodes(bytes, tables)` and `CodePages` (one Ogg
-page at a time): the cx2 decode without the network.
+For other decoders (the WebGPU one), the module also exports `readCodes(bytes, tables)` and
+`CodePages(bytes, tables, startSample)` (one Ogg page at a time, from a seek's first page): the cx2 decode without
+the network. The WebGPU decoder also uses the split-player exports `HqNet` and `HqSplitStream`, where the
+library plans windows of frames and the GPU runs the network.
 
 ### EnCodec streaming and overlap-add
 

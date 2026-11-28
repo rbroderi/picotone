@@ -7,14 +7,24 @@ const log = (text) => {
 };
 
 const params = new URLSearchParams(location.search);
+// ?backend=wasm|webgpu|auto (default wasm) and ?build=auto|threaded|single.
+const showBuild = (build) => {
+  const where = build.backend === "webgpu" ? `WebGPU (${build.gpu})` : "WebAssembly";
+  const kind = build.kind === "threaded" ? `threaded (${build.threads} threads)` : "single-threaded";
+  $("build").textContent = `${where}, ${kind} — ${build.reason}`;
+  $("build").classList.toggle("warn", build.backend !== "webgpu" && build.kind !== "threaded");
+};
 const decoder = await PicotoneDecoder.create({
   baseUrl: "./picotone/",
   modelsUrl: "./models/",
   build: params.get("build") ?? "auto",
+  backend: params.get("backend") ?? "wasm",
+  onBackendChange: (build) => {
+    showBuild(build);
+    log(`switched to WebAssembly: ${build.reason}`);
+  },
 });
-const { build } = decoder;
-$("build").textContent = `${build.kind === "threaded" ? `threaded (${build.threads} threads)` : "single-threaded"} — ${build.reason}`;
-if (build.kind !== "threaded") $("build").classList.add("warn");
+showBuild(decoder.build);
 $("context").textContent = `isSecureContext=${self.isSecureContext}, crossOriginIsolated=${self.crossOriginIsolated}`;
 
 let bytes = null;
@@ -90,7 +100,7 @@ async function play() {
     decoded = await playback.decoded;
     const s = decoded.stats;
     $("m-stats").textContent =
-      `${(s.decodeMs / 1000).toFixed(2)} s, ${s.speed.toFixed(2)}× realtime, first chunk ${s.firstChunkMs.toFixed(0)} ms, ` +
+      `${s.backend}: ${(s.decodeMs / 1000).toFixed(2)} s, ${s.speed.toFixed(2)}× realtime, first chunk ${s.firstChunkMs.toFixed(0)} ms, ` +
       `wasm memory ${(s.memoryBytes / 2 ** 20).toFixed(0)} MiB`;
     $("wav").disabled = false;
   } catch (e) {

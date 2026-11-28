@@ -46,11 +46,17 @@ export async function checkWebGpu(): Promise<WebGpuAvailability> {
   }
 }
 
-/** Requests a device with buffer limits large enough for the decoder's activations. */
-export async function requestDevice(): Promise<GPUDevice> {
-  const quick = isWebGpuAvailable();
-  if (!quick.available) throw new WebGpuUnavailableError(quick.reason);
-  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+/**
+ * Requests a device with buffer limits large enough for the decoder's activations, from `adapter` when given
+ * (else a high-performance adapter is requested).
+ */
+export async function requestDevice(given?: GPUAdapter): Promise<GPUDevice> {
+  let adapter = given ?? null;
+  if (!adapter) {
+    const quick = isWebGpuAvailable();
+    if (!quick.available) throw new WebGpuUnavailableError(quick.reason);
+    adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  }
   if (!adapter) throw new WebGpuUnavailableError('no WebGPU adapter is available (GPU blocklisted or disabled)');
   const want = 1 << 30;
   const requiredFeatures: GPUFeatureName[] = adapter.features.has('timestamp-query') ? ['timestamp-query'] : [];
@@ -64,7 +70,45 @@ export async function requestDevice(): Promise<GPUDevice> {
   return device;
 }
 
-export type BindingKind = 'uniform' | 'uniform-dynamic' | 'read' | 'rw';
+/**
+ * Validation and out-of-memory scopes around one stretch of synchronous GPU calls. Error scopes are per
+ * device, so a scope must never stay open across an `await`: another engine on the same device would push
+ * and pop in between and take this one's errors. Open it, make the calls, and `close()` before awaiting;
+ * the returned promise says whether those calls failed (await it before using their output).
+ */
+export class ErrorScope {
+  private closed: Promise<Error | null> | null = null;
+
+  private constructor(private readonly device: GPUDevice) {
+    device.pushErrorScope('validation');
+    device.pushErrorScope('out-of-memory');
+  }
+
+  static open(device: GPUDevice): ErrorScope {
+    return new ErrorScope(device);
+  }
+
+  /** Pops both scopes (once; later calls return the same promise). Resolves with the first error, or null. */
+  close(): Promise<Error | null> {
+    if (!this.closed) {
+      const oom = this.device.popErrorScope();
+      const invalid = this.device.popErrorScope();
+      this.closed = Promise.all([oom, invalid]).then(
+        ([o, v]) =>
+          o ? new Error(`GPU out of memory: ${o.message}`) : v ? new Error(`WebGPU validation error: ${v.message}`) : null,
+        (e: unknown) => (e instanceof Error ? e : new Error(String(e))),
+      );
+    }
+    return this.closed;
+  }
+}
+
+/** Throws the first error any of `scopes` reported. */
+export async function throwScopeErrors(scopes: readonly Promise<Error | null>[]): Promise<void> {
+  for (const error of await Promise.all(scopes)) if (error) throw error;
+}
+
+export type BindingKind ='uniform' | 'uniform-dynamic' | 'read' | 'rw';
 
 export interface Kernel {
   readonly label: string;

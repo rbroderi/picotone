@@ -76,11 +76,61 @@ function seam(channels, start = 0, end = channels[0].length) {
 let decoder = null;
 const loaded = new Map();
 
+/**
+ * The decoder workers' messages, as the protocol carries them: every worker this page starts records the
+ * requests posted to it and the replies it posts, with their times, while `tap.on` is set.
+ */
+const tap = { on: null, ackCancels: false };
+const NativeWorker = window.Worker;
+window.Worker = class TappedWorker extends NativeWorker {
+  constructor(url, options) {
+    super(url, options);
+    // The worker's name: `picotone` (WebAssembly) or `picotone-gpu`.
+    const name = options?.name ?? "";
+    this.tapName = name;
+    // Registered before the client's listener: the test-only `cancelHandled` replies stop here.
+    this.addEventListener("message", (event) => {
+      tap.on?.("reply", event.data, performance.now(), name);
+      if (event.data?.type === "cancelHandled") event.stopImmediatePropagation();
+    });
+  }
+
+  postMessage(message, transfer) {
+    // With `ackCancels`, each cancel asks the worker to say when it has handled it (a test-only field).
+    if (tap.ackCancels && message?.type === "cancel") message = { ...message, debugAck: true };
+    tap.on?.("request", message, performance.now(), this.tapName);
+    return super.postMessage(message, transfer);
+  }
+
+  terminate() {
+    tap.on?.("terminate", { type: "terminate" }, performance.now(), this.tapName);
+    return super.terminate();
+  }
+};
+
+/** The builds `onBackendChange` reported for the current decoder, and a hook the failover tests set. */
+let backendChanges = [];
+const hooks = { onBackendChange: null };
+
 window.picotoneTest = {
-  async init(build, threads = 0, relaxedSimd = true) {
+  async init(build, threads = 0, relaxedSimd = true, backend = "wasm", fault = null) {
     decoder?.dispose();
     loaded.clear();
-    decoder = await PicotoneDecoder.create({ baseUrl: "./picotone/", modelsUrl: "./models/", build, threads, relaxedSimd, cacheName: null });
+    backendChanges = [];
+    decoder = await PicotoneDecoder.create({
+      baseUrl: "./picotone/",
+      modelsUrl: "./models/",
+      build,
+      threads,
+      relaxedSimd,
+      backend,
+      cacheName: null,
+      ...(fault === null ? {} : { fault }),
+      onBackendChange: (b) => {
+        backendChanges.push(b);
+        hooks.onBackendChange?.(b);
+      },
+    });
     return { build: decoder.build, isSecureContext: self.isSecureContext, crossOriginIsolated: self.crossOriginIsolated, hardwareConcurrency: navigator.hardwareConcurrency };
   },
 
@@ -172,4 +222,482 @@ window.picotoneMemory = async (name, { build = "auto", threads = 0, relaxedSimd 
   }
 };
 window.picotoneInfo = (buffer) => readPicoHeader(buffer).audioLength;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function loadCase(name) {
+  const bytes = new Uint8Array(await (await fetch(`/test-data/${name}.pico`)).arrayBuffer());
+  const info = readPicoHeader(bytes);
+  if (!loaded.has(info.model)) loaded.set(info.model, await decoder.loadModel(info.model));
+  const ref = readWavFloat(await (await fetch(`/test-data/${name}.ref.wav`)).arrayBuffer());
+  return { bytes, info, ref };
+}
+
+/**
+ * Cancel test: `play()`, `stop()` after `stopMs`, then at once `decode()` from a later sample, `rounds` times
+ * over `names` in turn. Each result is compared with the reference. `late` counts chunks that reached the
+ * stopped playback's `onChunk` after `stop()`; `postedAfterCancel` counts the chunk messages the worker posted
+ * for the stopped decode after it had handled the cancel (they arrive after its test-only `cancelHandled`
+ * reply, as a worker's messages keep their order); `lateMessages` counts those that arrived after the cancel
+ * was sent, including ones the worker posted before it saw the cancel (printed only);
+ * `nextFirstChunkMs` is the time from the next decode's request to its first chunk message.
+ */
+window.picotoneCancel = async (names, rounds = 20, stopMs = 200) => {
+  const files = [];
+  for (const name of names) files.push({ name, ...(await loadCase(name)) });
+  const out = [];
+  for (let i = 0; i < rounds; i++) {
+    const { name, bytes, info, ref } = files[i % files.length];
+    // Request ids in order: the play's decode, then the next decode.
+    const ids = [];
+    const sentAt = new Map();
+    let cancelledId = null;
+    let cancelAt = null;
+    let lateMessages = 0;
+    let cancelHandled = false;
+    let postedAfterCancel = 0;
+    let nextFirstChunkMs = null;
+    tap.ackCancels = true;
+    tap.on = (kind, message, at) => {
+      if (kind === "request" && message.type === "decode") {
+        ids.push(message.id);
+        sentAt.set(message.id, at);
+      } else if (kind === "request" && message.type === "cancel") {
+        cancelledId = message.id;
+        cancelAt = at;
+      } else if (kind === "reply" && message.type === "cancelHandled") {
+        if (message.id === cancelledId) cancelHandled = true;
+      } else if (kind === "reply" && message.type === "chunk") {
+        if (message.id === cancelledId && cancelAt !== null && at >= cancelAt) lateMessages++;
+        if (message.id === cancelledId && cancelHandled) postedAfterCancel++;
+        if (ids.length > 1 && message.id === ids[1] && nextFirstChunkMs === null) nextFirstChunkMs = at - sentAt.get(message.id);
+      }
+    };
+    const context = new AudioContext({ sampleRate: 48000 });
+    await context.resume();
+    const silent = context.createGain();
+    silent.gain.value = 0;
+    silent.connect(context.destination);
+    let stopped = false;
+    let late = 0;
+    let chunksBeforeStop = 0;
+    const playback = decoder.play(context, bytes, {
+      destination: silent,
+      onChunk: () => {
+        if (stopped) late++;
+        else chunksBeforeStop++;
+      },
+    });
+    let playError = null;
+    playback.decoded.catch((e) => {
+      playError = String(e?.message ?? e);
+    });
+    await sleep(stopMs);
+    stopped = true;
+    playback.stop();
+    const startSample = Math.floor((((0.13 + 0.37 * i) % 0.9) * info.audioLength));
+    let result;
+    try {
+      result = await decoder.decode(bytes, { startSample });
+      await sleep(20);
+    } finally {
+      tap.on = null;
+      tap.ackCancels = false;
+      await context.close();
+    }
+    out.push({
+      name,
+      startSample,
+      chunksBeforeStop,
+      late,
+      lateMessages,
+      postedAfterCancel,
+      // False when the play had finished before stop() (no cancel was sent).
+      cancelSent: cancelAt !== null,
+      // Whether the worker's `cancelHandled` reply came (it must, for every cancel sent).
+      cancelHandled,
+      nextFirstChunkMs,
+      playError,
+      parity: compare(ref.channels.map((c) => c.subarray(startSample)), result.channels),
+    });
+  }
+  return out;
+};
+
+/**
+ * Two decodes at once on one worker: `decode()` of `nameA` from the start, then, once its first chunk has
+ * arrived, `decode()` of `nameB`. `aChunksBeforeB` counts A's chunk messages between B's request and B's
+ * first chunk message (the windows B waited for); both results are compared with their references.
+ */
+window.picotoneOverlap = async (nameA, nameB) => {
+  const a = await loadCase(nameA);
+  const b = await loadCase(nameB);
+  const ids = [];
+  const times = new Map();
+  let bSentAt = null;
+  let bFirstAt = null;
+  let aChunksBeforeB = 0;
+  tap.on = (kind, message, at) => {
+    if (kind === "request" && message.type === "decode") {
+      ids.push(message.id);
+      if (ids.length === 2) bSentAt = at;
+    } else if (kind === "reply" && message.type === "chunk") {
+      if (!times.has(message.id)) times.set(message.id, []);
+      times.get(message.id).push(at);
+      if (message.id === ids[1] && bFirstAt === null) bFirstAt = at;
+      if (message.id === ids[0] && bSentAt !== null && bFirstAt === null) aChunksBeforeB++;
+    }
+  };
+  try {
+    let firstA;
+    const aStarted = new Promise((resolve) => (firstA = resolve));
+    const aDone = decoder.decode(a.bytes, { onChunk: () => firstA() });
+    await aStarted;
+    const t0 = performance.now();
+    const bDone = decoder.decode(b.bytes);
+    const [ra, rb] = await Promise.all([aDone, bDone]);
+    const aTimes = times.get(ids[0]) ?? [];
+    const gaps = aTimes.slice(1).map((t, i) => t - aTimes[i]).sort((x, y) => x - y);
+    return {
+      bFirstChunkMs: bFirstAt === null ? null : bFirstAt - bSentAt,
+      bWallMs: performance.now() - t0,
+      aChunksBeforeB,
+      aChunks: aTimes.length,
+      aMedianChunkGapMs: gaps.length > 0 ? gaps[Math.floor(gaps.length / 2)] : null,
+      // B finished before A: the decodes interleaved rather than ran one after the other.
+      bFinishedFirst: (times.get(ids[1]) ?? []).at(-1) < aTimes.at(-1),
+      parityA: compare(a.ref.channels, ra.channels),
+      parityB: compare(b.ref.channels, rb.channels),
+    };
+  } finally {
+    tap.on = null;
+  }
+};
+
+/**
+ * Main-thread long tasks (over 50 ms, `PerformanceObserver` `longtask`) while `play()` streams a whole file
+ * from the worker: their count and the longest, from the call to the end of the decode.
+ */
+window.picotoneLongTasks = async (name) => {
+  const { bytes } = await loadCase(name);
+  const supported = PerformanceObserver.supportedEntryTypes?.includes("longtask") === true;
+  const entries = [];
+  const observer = supported ? new PerformanceObserver((list) => entries.push(...list.getEntries())) : null;
+  observer?.observe({ type: "longtask" });
+  const context = new AudioContext({ sampleRate: 48000 });
+  await context.resume();
+  const silent = context.createGain();
+  silent.gain.value = 0;
+  silent.connect(context.destination);
+  const t0 = performance.now();
+  const playback = decoder.play(context, bytes, { destination: silent });
+  const result = await playback.decoded;
+  const t1 = performance.now();
+  // Entries are delivered after the task ends; give the observer a turn.
+  await sleep(100);
+  observer?.disconnect();
+  playback.stop();
+  await context.close();
+  const during = entries.filter((e) => e.startTime + e.duration >= t0 && e.startTime <= t1);
+  return {
+    supported,
+    decodeMs: t1 - t0,
+    speed: result.stats.speed,
+    count: during.length,
+    maxMs: during.reduce((m, e) => Math.max(m, e.duration), 0),
+  };
+};
+/** Gaps and repeats in chunk spans `[{offset, length}]` (in arrival order) over `[start, end)`, in samples. */
+function contiguity(spans, start, end) {
+  let at = start;
+  let gaps = 0;
+  let repeats = 0;
+  let breaks = 0;
+  for (const { offset, length } of spans) {
+    if (offset > at) gaps += offset - at;
+    if (offset < at) repeats += Math.min(at, offset + length) - offset;
+    if (offset !== at) breaks++;
+    at = Math.max(at, offset + length);
+  }
+  if (at < end) gaps += end - at;
+  return { gaps, repeats, breaks, covered: at - start, contiguous: gaps === 0 && repeats === 0 && at === end };
+}
+
+/** Records the protocol traffic per worker name while `run` runs. */
+async function traced(run) {
+  const log = [];
+  tap.on = (kind, message, at, worker) =>
+    log.push({
+      kind,
+      type: message.type,
+      id: message.id,
+      startSample: message.startSample,
+      // A decode request's model, from its file (read before the buffer is transferred).
+      model: kind === "request" && message.type === "decode" ? readPicoHeader(new Uint8Array(message.bytes)).model : message.model,
+      code: message.code,
+      worker,
+    });
+  try {
+    return { value: await run(), log };
+  } finally {
+    tap.on = null;
+  }
+}
+
+/** One decode's chunk spans, its result against the reference, and the samples around the switch. */
+function lossReport(name, ref, result, spans, log, model, startSample = 0) {
+  const wasmDecodes = log.filter((e) => e.kind === "request" && e.type === "decode" && e.worker === "picotone" && e.model === model);
+  const switchAt = wasmDecodes[0]?.startSample ?? null;
+  const audioLength = ref.channels[0].length;
+  const refFrom = ref.channels.map((c) => c.subarray(startSample));
+  // ±0.1 s around the first continued sample.
+  const half = Math.round(0.1 * ref.rate);
+  const around =
+    switchAt === null
+      ? null
+      : (() => {
+          const a = Math.max(startSample, switchAt - half);
+          const b = Math.min(audioLength, switchAt + half);
+          return { from: a, to: b, ...compare(ref.channels.map((c) => c.subarray(a, b)), result.channels.map((c) => c.subarray(a - startSample, b - startSample))) };
+        })();
+  return {
+    name,
+    switchAt,
+    chunks: spans.length,
+    contiguity: contiguity(spans, startSample, audioLength),
+    parity: compare(refFrom, result.channels),
+    around,
+    statsBackend: result.stats.backend,
+  };
+}
+
+/**
+ * `auto` with the GPU device destroyed after `afterChunks` chunk messages: `play()` streams `name` through the
+ * switch to WebAssembly. Reports the chunks' contiguity, the result against native (whole and around the
+ * switch), the backend after, `onBackendChange` calls, and whether the GPU worker was ended. `fraction` seeks
+ * (`startSample` at that fraction of the file), `layer` plays with the file's `.picol`, `loop` passes `loop: true`.
+ */
+window.picotoneFailover = async (name, afterChunks = 3, { fraction = 0, layer = false, loop = false } = {}) => {
+  const env = await window.picotoneTest.init("auto", 0, true, "auto", { kind: "lose-device", afterChunks });
+  const { bytes, info, ref } = await loadCase(name);
+  const layerBytes = layer ? new Uint8Array(await (await fetch(`/test-data/${name}.picol`)).arrayBuffer()) : null;
+  const startSample = Math.floor(fraction * info.audioLength);
+  const spans = [];
+  const context = new AudioContext({ sampleRate: 48000 });
+  await context.resume();
+  const silent = context.createGain();
+  silent.gain.value = 0;
+  silent.connect(context.destination);
+  let started = null;
+  const { value: result, log } = await traced(async () => {
+    const playback = decoder.play(context, bytes, {
+      destination: silent,
+      startSample,
+      loop,
+      ...(layerBytes === null ? {} : { layer: layerBytes }),
+      onChunk: (c) => spans.push({ offset: c.offset, length: c.length }),
+    });
+    const audio = await playback.decoded;
+    started = await playback.started;
+    playback.stop();
+    return audio;
+  });
+  await context.close();
+  return {
+    ...lossReport(name, ref, result, spans, log, info.model, startSample),
+    startSample,
+    layered: result.stats.layered,
+    playStartedMs: started,
+    initialBackend: env.build.backend,
+    backendAfter: decoder.build.backend,
+    reasonAfter: decoder.build.reason,
+    backendChanges: backendChanges.length,
+    gpuTerminated: log.some((e) => e.kind === "terminate" && e.worker === "picotone-gpu"),
+    wasmLoads: log.filter((e) => e.kind === "request" && e.type === "load" && e.worker === "picotone").map((e) => e.model),
+  };
+};
+
+/** Two decodes running at the loss (B starts after A's first chunk); both must continue on WebAssembly. */
+window.picotoneFailoverPair = async (nameA, nameB, afterChunks = 3) => {
+  await window.picotoneTest.init("auto", 0, true, "auto", { kind: "lose-device", afterChunks });
+  const a = await loadCase(nameA);
+  const b = await loadCase(nameB);
+  const spansA = [];
+  const spansB = [];
+  const { value, log } = await traced(async () => {
+    let firstA;
+    const aStarted = new Promise((resolve) => (firstA = resolve));
+    const aDone = decoder.decode(a.bytes, {
+      onChunk: (c) => {
+        spansA.push({ offset: c.offset, length: c.length });
+        firstA();
+      },
+    });
+    await aStarted;
+    const bDone = decoder.decode(b.bytes, { onChunk: (c) => spansB.push({ offset: c.offset, length: c.length }) });
+    return Promise.all([aDone, bDone]);
+  });
+  const wasmDecodes = log.filter((e) => e.kind === "request" && e.type === "decode" && e.worker === "picotone");
+  // The two files use different models, so each continuation is matched to its decode by model.
+  return {
+    a: lossReport(nameA, a.ref, value[0], spansA, log, a.info.model),
+    b: lossReport(nameB, b.ref, value[1], spansB, log, b.info.model),
+    continuations: wasmDecodes.map((e) => `${e.model}@${e.startSample}`),
+    backendAfter: decoder.build.backend,
+    backendChanges: backendChanges.length,
+    loadedBefore: [...loaded.keys()],
+    wasmLoads: log.filter((e) => e.kind === "request" && e.type === "load" && e.worker === "picotone").map((e) => e.model),
+    gpuTerminated: log.some((e) => e.kind === "terminate" && e.worker === "picotone-gpu"),
+  };
+};
+
+/**
+ * A loss at a decode's last chunk: that decode has every sample and ends normally; the next decode finds the
+ * device lost and continues (from its start) on WebAssembly.
+ */
+window.picotoneLossAtEnd = async (name, afterChunks) => {
+  await window.picotoneTest.init("auto", 0, true, "auto", { kind: "lose-device", afterChunks });
+  const { bytes, ref } = await loadCase(name);
+  let chunks = 0;
+  const first = await decoder.decode(bytes, { onChunk: () => chunks++ });
+  const second = await decoder.decode(bytes);
+  return {
+    chunks,
+    first: { backend: first.stats.backend, parity: compare(ref.channels, first.channels) },
+    second: { backend: second.stats.backend, parity: compare(ref.channels, second.channels) },
+    backendChanges: backendChanges.length,
+    backendAfter: decoder.build.backend,
+  };
+};
+
+/**
+ * The loss lands after a decode's last chunk and before its `done` (fault `lose-before-done`): the decode
+ * resolves at once with the client's stats (NaN where not measured, the layer as the chunks reported it), and
+ * the next decode runs on WebAssembly.
+ */
+window.picotoneLossBeforeDone = async (name, layer = false) => {
+  await window.picotoneTest.init("auto", 0, true, "auto", { kind: "lose-before-done" });
+  const { bytes, info, ref } = await loadCase(name);
+  const layerBytes = layer ? new Uint8Array(await (await fetch(`/test-data/${name}.picol`)).arrayBuffer()) : null;
+  const spans = [];
+  const first = await decoder.decode(bytes, {
+    ...(layerBytes === null ? {} : { layer: layerBytes }),
+    onChunk: (c) => spans.push({ offset: c.offset, length: c.length }),
+  });
+  const second = await decoder.decode(bytes, layerBytes === null ? {} : { layer: layerBytes.slice() });
+  const s = first.stats;
+  return {
+    chunks: spans.length,
+    contiguity: contiguity(spans, 0, info.audioLength),
+    first: {
+      backend: s.backend,
+      layered: s.layered,
+      layerError: s.layerError,
+      unmeasured: ["cx2Ms", "networkMs", "firstChunkMemoryBytes", "memoryBytes"].filter((k) => Number.isNaN(s[k])),
+      decodeMs: s.decodeMs,
+      firstChunkMs: s.firstChunkMs,
+      parity: compare(ref.channels, first.channels),
+    },
+    second: { backend: second.stats.backend, layered: second.stats.layered, parity: compare(ref.channels, second.channels) },
+    backendChanges: backendChanges.length,
+  };
+};
+
+/** Init that never answers (fault `no-init-reply`): `auto` falls back after the timeout, `webgpu` rejects. */
+window.picotoneInitTimeout = async (backend) => {
+  const t0 = performance.now();
+  try {
+    const env = await window.picotoneTest.init("auto", 0, true, backend, { kind: "no-init-reply" });
+    return { ok: true, ms: performance.now() - t0, backend: env.build.backend, reason: env.build.reason };
+  } catch (e) {
+    decoder = null;
+    return { ok: false, ms: performance.now() - t0, code: e?.code ?? null, message: String(e?.message ?? e) };
+  }
+};
+
+/**
+ * dispose() with decodes pending: `during: "switch"` disposes while `auto` starts the WebAssembly worker after a
+ * loss (a decode waits for the switch); `during: "decode"` disposes a plain decode after its first chunk. Each
+ * pending decode must reject with `disposed`, at once.
+ */
+window.picotoneDispose = async (name, during) => {
+  await window.picotoneTest.init("auto", 0, true, "auto", during === "switch" ? { kind: "lose-device", afterChunks: 3 } : null);
+  const { bytes } = await loadCase(name);
+  let disposedAt = null;
+  const settle = (p) => p.then(() => ({ code: "resolved", at: performance.now() }), (e) => ({ code: e?.code ?? String(e), at: performance.now() }));
+  const { value } = await traced(async () => {
+    const d = decoder;
+    let firstChunk;
+    const gotChunk = new Promise((resolve) => (firstChunk = resolve));
+    const running = settle(d.decode(bytes, { onChunk: () => firstChunk() }));
+    if (during === "switch") {
+      tap.on = ((inner) => (kind, message, at, worker) => {
+        inner(kind, message, at, worker);
+        // The switch has started the WebAssembly worker: dispose now.
+        if (kind === "request" && message.type === "init" && worker === "picotone" && disposedAt === null) {
+          disposedAt = performance.now();
+          d.dispose();
+        }
+      })(tap.on);
+    } else {
+      await gotChunk;
+      disposedAt = performance.now();
+      d.dispose();
+    }
+    const timeout = new Promise((resolve) => setTimeout(() => resolve({ code: "hung", at: performance.now() }), 5000));
+    const r = await Promise.race([running, timeout]);
+    const late = settle(d.decode(bytes));
+    return { decode: r, after: await Promise.race([late, timeout]) };
+  });
+  decoder = null;
+  return {
+    disposed: disposedAt !== null,
+    code: value.decode.code,
+    rejectMs: disposedAt === null ? null : value.decode.at - disposedAt,
+    afterDispose: value.after.code,
+  };
+};
+
+/** `webgpu` (no fallback) with the same fault: the decode must reject with `device-lost`. */
+window.picotoneLossWebgpu = async (name, afterChunks = 3) => {
+  await window.picotoneTest.init("auto", 0, true, "webgpu", { kind: "lose-device", afterChunks });
+  const { bytes } = await loadCase(name);
+  let chunks = 0;
+  try {
+    await decoder.decode(bytes, { onChunk: () => chunks++ });
+    return { rejected: false, code: null, message: null, chunks, backendAfter: decoder.build.backend };
+  } catch (e) {
+    return { rejected: true, code: e?.code ?? null, message: String(e?.message ?? e), chunks, backendAfter: decoder.build.backend };
+  }
+};
+
+/**
+ * A cancel during the switch: the decode is aborted from `onBackendChange` (the WebAssembly worker is up and
+ * holds the models, the continuation not yet sent). It must reject with `cancelled` and send no continuation;
+ * a decode after it must work on WebAssembly.
+ */
+window.picotoneCancelSwitch = async (name, afterChunks = 3) => {
+  await window.picotoneTest.init("auto", 0, true, "auto", { kind: "lose-device", afterChunks });
+  const { bytes, ref } = await loadCase(name);
+  const controller = new AbortController();
+  hooks.onBackendChange = () => controller.abort();
+  let code = null;
+  const { log } = await traced(async () => {
+    try {
+      await decoder.decode(bytes, { signal: controller.signal });
+    } catch (e) {
+      code = e?.code ?? String(e);
+    }
+    await sleep(300);
+  });
+  hooks.onBackendChange = null;
+  const after = await decoder.decode(bytes);
+  return {
+    code,
+    backendChanges: backendChanges.length,
+    continuationsSent: log.filter((e) => e.kind === "request" && e.type === "decode" && e.worker === "picotone").length,
+    afterBackend: after.stats.backend,
+    afterParity: compare(ref.channels, after.channels),
+  };
+};
 window.picotoneReady = true;

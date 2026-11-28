@@ -106,6 +106,29 @@ pub(crate) enum DevCommand {
         #[arg(long, default_value_t = 2)]
         channels: usize,
     },
+    /// Write the HQ decoder's head output (and the post-filter's raw gains) for
+    /// codes, as little-endian f32 (the head `[frame][2050]`, then the gains
+    /// `[frame][1025]` when the post-filter runs); prints a JSON line. For
+    /// checking a network run elsewhere.
+    HqHead {
+        /// The decoder weights (`dac44_vocos.safetensors`).
+        #[arg(long)]
+        decoder: PathBuf,
+        /// Codes, `[frames, K]` u16 (.npy), K at least `--codebooks`.
+        #[arg(long)]
+        codes: PathBuf,
+        /// Codebooks per frame to decode with (the first columns).
+        #[arg(long)]
+        codebooks: usize,
+        /// First frame.
+        #[arg(long, default_value_t = 0)]
+        start: usize,
+        /// Frames from `--start` (default: to the end).
+        #[arg(long)]
+        frames: Option<usize>,
+        /// Output .f32 file.
+        output: PathBuf,
+    },
     /// Pack dumped HQ codes (`dev codes` output: `.json` sidecars with their
     /// `.npy` files) into cx2 HQ streams at each tier, check that they decode
     /// back, and report bits per code and the cx2 time. Run it with
@@ -242,7 +265,9 @@ pub(crate) fn run(command: &DevCommand, tables: &Path) -> Result<()> {
             inputs,
             tiers,
         } => dac_pack(table, inputs, tiers),
-        DevCommand::DacBench { .. } | DevCommand::LayerCost { .. } => run_dac(command),
+        DevCommand::DacBench { .. } | DevCommand::LayerCost { .. } | DevCommand::HqHead { .. } => {
+            run_dac(command)
+        }
     }
 }
 
@@ -648,8 +673,60 @@ fn run_dac(command: &DevCommand) -> Result<()> {
             ps_kbps,
             group,
         } => layer_cost(table, inputs, bases, *top, *ps_kbps, *group),
+        DevCommand::HqHead {
+            decoder,
+            codes,
+            codebooks,
+            start,
+            frames,
+            output,
+        } => hq_head(decoder, codes, *codebooks, *start, *frames, output),
         _ => anyhow::bail!("not an HQ codec command"),
     }
+}
+
+/// `dev hq-head`: the head's raw output (and the post-filter's) for frames of a code file.
+fn hq_head(
+    decoder: &Path,
+    codes: &Path,
+    codebooks: usize,
+    start: usize,
+    frames: Option<usize>,
+    output: &Path,
+) -> Result<()> {
+    let decoder = picotone::vocos::VocosDecoder::load(decoder)?;
+    let (all, columns) = read_npy(codes)?;
+    ensure!(
+        (1..=columns).contains(&codebooks),
+        "{codebooks} codebooks asked for; the codes have {columns} columns"
+    );
+    let total = all.len() / columns;
+    ensure!(start <= total, "--start {start} is past the {total} frames");
+    let end = frames.map_or(Ok(total), |n| {
+        start
+            .checked_add(n)
+            .filter(|&end| end <= total)
+            .with_context(|| format!("--start {start} --frames {n} is past the {total} frames"))
+    })?;
+    let cut: Vec<u16> = all[start * columns..end * columns]
+        .chunks_exact(columns)
+        .flat_map(|row| row[..codebooks].iter().copied())
+        .collect();
+    let (head, gains) = decoder.head_outputs(&cut, codebooks)?;
+    let mut bytes = Vec::with_capacity(4 * (head.len() + gains.as_ref().map_or(0, Vec::len)));
+    for v in head.iter().chain(gains.iter().flatten()) {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(output, bytes).with_context(|| format!("writing {}", output.display()))?;
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "frames": end - start,
+            "bins": decoder.bins(),
+            "gains": gains.is_some(),
+        })
+    );
+    Ok(())
 }
 
 /// Loads the Vocos HQ decoder.

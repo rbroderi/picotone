@@ -4,15 +4,18 @@ import {
   type DecodedAudio,
   type PicoHeader,
   type WeightDtype,
-  PicotoneWebGpu,
+  type GpuDecoder,
   bandwidthKbps,
   checkWebGpu,
   encodeWav,
   frameRate,
+  loadDecoder,
   parseHeader,
 } from '../index.js';
 
-const MODEL_BASE_URL = 'public/models/';
+// The server (tools/serve.mjs) mounts wasm/www/models/ at /models/ and wasm/www/picotone/ at /picotone/.
+const MODELS_URL = '/models/';
+const WASM_URL = '/picotone/pkg-st/';
 const SAMPLE_RATES: Record<string, number> = { encodec_24khz: 24000, encodec_48khz: 48000 };
 const CHANNELS: Record<string, number> = { encodec_24khz: 1, encodec_48khz: 2 };
 
@@ -41,7 +44,7 @@ const ui = {
 let gpuOk = false;
 let current: { name: string; bytes: Uint8Array; header: PicoHeader } | null = null;
 let decoded: DecodedAudio | null = null;
-const models = new Map<string, Promise<PicotoneWebGpu>>();
+const models = new Map<string, Promise<GpuDecoder>>();
 let ctx: AudioContext | null = null;
 let sources: AudioBufferSourceNode[] = [];
 
@@ -148,13 +151,14 @@ async function openFile(file: File): Promise<void> {
   }
 }
 
-function getModel(name: string, dtype: WeightDtype): Promise<PicotoneWebGpu> {
+function getModel(name: string, dtype: WeightDtype): Promise<GpuDecoder> {
   const key = `${name}/${dtype}`;
   let p = models.get(key);
   if (!p) {
-    p = PicotoneWebGpu.load({
+    p = loadDecoder({
       model: name,
-      baseUrl: MODEL_BASE_URL,
+      modelsUrl: MODELS_URL,
+      wasmUrl: WASM_URL,
       dtype,
       onProgress: (loaded, total) => {
         ui.progress.value = total ? loaded / total : 0;

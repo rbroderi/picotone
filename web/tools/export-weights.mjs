@@ -1,11 +1,8 @@
 // Exports decoder-only EnCodec weights for the WebGPU decoder.
 //
 // Reads ../weights/encodec_<sr>.safetensors and .json (read-only) and writes
-//   public/models/<name>/weights-f32.bin, weights-f16.bin and manifest.json,
-//   public/models/<name>/EnCodec-MIT.txt and public/models/EnCodec-MIT.txt (the weights' licence),
-//   public/models/<table>.ecxm (each model's default cx2 table, from ../models) and
-//   public/models/cx2-tables.json ({ tables: [{ file, model, hash }] }).
-// The cx2 WebAssembly module goes to public/models/cx2/ at build time (tools/build.mjs).
+//   ../wasm/www/models/<name>/weights-f32.bin, weights-f16.bin, manifest.json and EnCodec-MIT.txt (the weights' licence).
+// The cx2 tables and cx2-tables.json are written by ../wasm/tools/export-models.mjs, which owns them.
 //
 // Weight norm is folded at export (g * v / ||v|| over dim 0) and every tensor
 // is stored in the layout the WGSL kernels read directly:
@@ -27,7 +24,7 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 let weightsDir = resolve(here, '..', '..', 'weights');
-let outDir = resolve(here, '..', 'public', 'models');
+let outDir = resolve(here, '..', '..', 'wasm', 'www', 'models');
 const names = [];
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--weights') weightsDir = resolve(args[++i]);
@@ -36,22 +33,7 @@ for (let i = 0; i < args.length; i++) {
 }
 if (names.length === 0) names.push('encodec_24khz', 'encodec_48khz');
 
-const tablesDir = resolve(here, '..', '..', 'models');
 const licence = resolve(here, '..', '..', 'LICENSES', 'EnCodec-MIT.txt');
-// The table each model codes with by default (as the picotone command line).
-const TABLES = { encodec_24khz: 'cx2_encodec_24khz_v5.ecxm', encodec_48khz: 'cx2_encodec_48khz_net2_v5.ecxm' };
-const tableList = [];
-
-/** The hash a .pico stream stores for a self-contained table: FNV-1a 64 of its bytes, as 16 hex digits. */
-function tableHash(bytes) {
-  if (bytes.subarray(0, 4).toString('latin1') !== 'ECXM' || bytes.readUInt32LE(4) !== 5) {
-    throw new Error('not a self-contained (version 5) cx2 table');
-  }
-  let h = 0xcbf29ce484222325n;
-  for (const b of bytes) h = ((h ^ BigInt(b)) * 0x100000001b3n) & 0xffffffffffffffffn;
-  return h.toString(16).padStart(16, '0');
-}
-
 function readSafetensors(path) {
   const buf = readFileSync(path);
   const len = Number(buf.readBigUInt64LE(0));
@@ -298,19 +280,4 @@ for (const name of names) {
       `f32 ${mb('weights-f32.bin')} MB, f16 ${mb('weights-f16.bin')} MB -> ${dir}`,
   );
   copyFileSync(licence, join(dir, 'EnCodec-MIT.txt'));
-  const table = TABLES[name];
-  const bytes = readFileSync(join(tablesDir, table));
-  copyFileSync(join(tablesDir, table), join(outDir, table));
-  tableList.push({ file: table, model: name, hash: tableHash(bytes) });
-  console.log(`${name}: table ${table} (${(bytes.length / 1e6).toFixed(1)} MB, hash ${tableList.at(-1).hash})`);
 }
-copyFileSync(licence, join(outDir, 'EnCodec-MIT.txt'));
-// Keep tables of models not exported this time.
-let previous = [];
-try {
-  previous = JSON.parse(readFileSync(join(outDir, 'cx2-tables.json'), 'utf8')).tables ?? [];
-} catch {
-  previous = [];
-}
-const merged = [...previous.filter((e) => !tableList.some((n) => n.model === e.model)), ...tableList];
-writeFileSync(join(outDir, 'cx2-tables.json'), JSON.stringify({ tables: merged }, null, 2) + '\n');

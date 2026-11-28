@@ -16,6 +16,7 @@ import type {
   Request,
   Response,
 } from "./protocol.js";
+import { fetchBytes, openCache } from "./cache.js";
 
 // Minimal typings of the wasm-bindgen output in pkg-st/, pkg-st-fma/ and pkg-mt/.
 interface WasmChunk {
@@ -70,7 +71,6 @@ interface TableManifest {
 interface WorkerScope {
   readonly crossOriginIsolated?: boolean;
   readonly isSecureContext?: boolean;
-  readonly caches?: CacheStorage;
   readonly navigator: { readonly hardwareConcurrency?: number };
   postMessage(message: Response, transfer?: Transferable[]): void;
   addEventListener(type: "message", listener: (event: MessageEvent<Request>) => void): void;
@@ -97,6 +97,13 @@ const cancelled = new Set<number>();
 
 function post(message: Response, transfer: Transferable[] = []): void {
   scope.postMessage(message, transfer);
+}
+
+/** The decode was cancelled (`cancel`): the error the client gets carries the code `cancelled`. */
+class CancelledError extends Error {
+  constructor() {
+    super("decode cancelled");
+  }
 }
 
 function errorText(error: unknown): string {
@@ -186,6 +193,8 @@ async function start(request: InitRequest): Promise<Runtime> {
           threads: pkg.threadCount(),
           crossOriginIsolated: isolated,
           isSecureContext: secure,
+          backend: "wasm",
+          gpu: null,
           reason: `cross-origin isolated: running ${pkg.threadCount()} rayon threads`,
         },
       };
@@ -210,6 +219,8 @@ async function start(request: InitRequest): Promise<Runtime> {
           threads: pkg.threadCount(),
           crossOriginIsolated: isolated,
           isSecureContext: secure,
+          backend: "wasm",
+          gpu: null,
           reason: `single-threaded, relaxed SIMD: ${reason}`,
         },
       };
@@ -227,6 +238,8 @@ async function start(request: InitRequest): Promise<Runtime> {
       threads: pkg.threadCount(),
       crossOriginIsolated: isolated,
       isSecureContext: secure,
+      backend: "wasm",
+      gpu: null,
       reason: `single-threaded, ${simd}: ${reason}`,
     },
   };
@@ -237,66 +250,6 @@ async function ready(): Promise<Runtime> {
     throw new Error("the worker was not initialised");
   }
   return runtime;
-}
-
-/** Fetches `url`, reporting progress, through Cache Storage when available. */
-async function fetchBytes(
-  url: string,
-  cache: Cache | null,
-  onProgress: (loaded: number, total: number) => void,
-): Promise<{ bytes: Uint8Array; fetched: number; fromCache: boolean }> {
-  const cached = cache === null ? undefined : await cache.match(url);
-  const fromCache = cached !== undefined;
-  const response = cached ?? (await fetch(url));
-  if (!response.ok) {
-    throw new Error(`fetching ${url} failed: HTTP ${response.status}`);
-  }
-  if (!fromCache && cache !== null) {
-    await cache.put(url, response.clone());
-  }
-  const total = Number(response.headers.get("content-length") ?? 0);
-  const body = response.body;
-  if (body === null) {
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    onProgress(bytes.length, bytes.length);
-    return { bytes, fetched: fromCache ? 0 : bytes.length, fromCache };
-  }
-  // Read straight into one buffer of the announced size, so the file is held
-  // once rather than as parts plus their concatenation. (A compressed
-  // response announces less than it holds; the buffer then grows.)
-  const reader = body.getReader();
-  let bytes = new Uint8Array(total > 0 ? total : 1 << 20);
-  let loaded = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
-    }
-    if (loaded + value.length > bytes.length) {
-      const grown = new Uint8Array(Math.max(2 * bytes.length, loaded + value.length));
-      grown.set(bytes.subarray(0, loaded));
-      bytes = grown;
-    }
-    bytes.set(value, loaded);
-    loaded += value.length;
-    onProgress(loaded, total);
-  }
-  if (loaded < bytes.length) {
-    bytes = bytes.slice(0, loaded);
-  }
-  return { bytes, fetched: fromCache ? 0 : loaded, fromCache };
-}
-
-async function openCache(name: string | null): Promise<Cache | null> {
-  // Cache Storage exists only in secure contexts.
-  if (name === null || scope.caches === undefined) {
-    return null;
-  }
-  try {
-    return await scope.caches.open(name);
-  } catch {
-    return null;
-  }
 }
 
 async function load(request: LoadRequest): Promise<void> {
@@ -424,7 +377,7 @@ async function decode(request: DecodeRequest): Promise<void> {
   try {
     for (;;) {
       if (cancelled.delete(request.id)) {
-        throw new Error("decode cancelled");
+        throw new CancelledError();
       }
       const chunk = stream.decodeNext(decoder, maxSegments);
       if (chunk === undefined) {
@@ -475,6 +428,7 @@ async function decode(request: DecodeRequest): Promise<void> {
         memoryBytes: memory.buffer.byteLength,
         layered,
         layerError,
+        backend: "wasm",
       },
     });
   } finally {
@@ -502,6 +456,8 @@ async function handle(request: Request): Promise<void> {
       return decode(request);
     case "cancel":
       cancelled.add(request.id);
+      // Test hook: from here on no chunk is posted for this id (the decode loop checks the set first).
+      if (request.debugAck === true) post({ type: "cancelHandled", id: request.id });
       return;
   }
 }
@@ -509,6 +465,11 @@ async function handle(request: Request): Promise<void> {
 scope.addEventListener("message", (event) => {
   const request = event.data;
   handle(request).catch((error: unknown) => {
-    post({ type: "error", id: request.id, message: errorText(error) });
+    post({
+      type: "error",
+      id: request.id,
+      message: errorText(error),
+      ...(error instanceof CancelledError ? { code: "cancelled" as const } : {}),
+    });
   });
 });

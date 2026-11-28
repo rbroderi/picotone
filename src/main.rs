@@ -240,6 +240,9 @@ struct WavOptions {
     /// --float, samples over full scale are kept).
     #[arg(long)]
     no_limit: bool,
+    /// HQ: skip the declicker (for measurements).
+    #[arg(long, hide = true)]
+    no_declick: bool,
     /// cx2 table to decode with, instead of the one the tables directory holds for the file.
     #[arg(long)]
     table: Option<PathBuf>,
@@ -288,7 +291,7 @@ fn main() -> Result<()> {
                         options.table.as_deref(),
                         stream.info.table_hash,
                     )?;
-                    let audio = hq::decode(&weights(), &table, stream)?;
+                    let audio = hq::decode(&weights(), &table, stream, !options.no_declick)?;
                     write_wav(output, &audio, options)?;
                 }
                 Codec::Encodec(_) => {
@@ -317,7 +320,7 @@ fn main() -> Result<()> {
                     }
                     let table =
                         hq::find_table(&tables(), wav.table.as_deref(), stream.info.table_hash)?;
-                    let audio = hq::decode(&weights(), &table, stream)?;
+                    let audio = hq::decode(&weights(), &table, stream, !wav.no_declick)?;
                     write_wav(output, &audio, wav)?;
                 }
                 Header::Encodec(info) => {

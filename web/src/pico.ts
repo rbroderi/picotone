@@ -11,8 +11,8 @@
  * ```text
  * <models>/cx2-tables.json        { tables: [{ file, model, hash }] }
  * <models>/<table>.ecxm           the cx2 tables it lists
- * <models>/cx2/picotone.js        wasm-bindgen glue (single-threaded build)
- * <models>/cx2/picotone_bg.wasm
+ * <wasmUrl>/picotone.js           wasm-bindgen glue (single-threaded build, wasm/www/picotone/pkg-st/)
+ * <wasmUrl>/picotone_bg.wasm
  * ```
  */
 
@@ -37,13 +37,32 @@ export interface CodedSegment {
 }
 
 /**
+ * How a decode from a start sample runs (computed by the library, `player::encodec_seek`). The codes start
+ * at segment `firstSegment` (coded sample `rawStart`). The decoded samples go through a trimmer made with
+ * `trimPreSkip`, `trimLength` and `trimLoop`, then the first `drop` are removed, then the limiter runs and
+ * its first `preRoll` samples are dropped: the first one left is the start sample. With start 0 it is the
+ * file's own trim and nothing is dropped.
+ */
+export interface SeekPlan {
+  readonly preRoll: number;
+  readonly firstSegment: number;
+  readonly rawStart: number;
+  readonly trimPreSkip: number;
+  readonly trimLength: number;
+  readonly trimLoop: boolean;
+  readonly drop: number;
+}
+
+/**
  * A file's codes, range-decoded one Ogg page at a time as they are asked for
  * (so the GPU can start on the first page while later ones are still coded).
- * Ask in order: segments in increasing index, frames in increasing start.
+ * Ask in order: segments in increasing index (from `plan.firstSegment`), frames in increasing start.
  */
 export interface PicoCodes {
   readonly header: PicoHeader;
-  /** Latent frames per segment (one entry for the causal 24 kHz model). */
+  /** The seek plan for the start sample the codes were opened at. */
+  readonly plan: SeekPlan;
+  /** Latent frames per segment of the whole file (one entry for the causal 24 kHz model). */
   readonly segmentFrames: readonly number[];
   /** Segment `index` of a segmented (48 kHz) file. */
   segment(index: number): CodedSegment;
@@ -62,7 +81,7 @@ export function parseHeader(bytes: Uint8Array): PicoHeader {
   }
 }
 
-interface WasmTables {
+export interface WasmTables {
   add(table: Uint8Array): string;
   has(hash: string): boolean;
 }
@@ -76,14 +95,79 @@ interface WasmCodes {
 interface WasmCodePages {
   readonly info: string;
   readonly pageCount: number;
+  /** JSON: `preRoll, firstSegment, rawStart, trimPreSkip, trimLength, trimLoop, drop`. */
+  readonly plan: string;
   nextPage(): WasmCodes | undefined;
   free(): void;
 }
 
-interface WasmPkg {
+/** The HQ network as the library sees it when it runs outside (here: on the GPU). */
+export interface WasmHqNet {
+  readonly codebookHash: string;
+  free(): void;
+}
+
+/** The frames the network decodes next, as if they were a whole file. */
+export interface WasmHqWindow {
+  /** First frame, counted from the file's first frame. */
+  readonly start: number;
+  readonly frames: number;
+  /** Coded channels. */
+  readonly channels: number;
+  /** Codebooks per frame, per coded channel. */
+  codebooks(): Uint32Array;
+  /** Per coded channel, 1 when the post-filter runs on it. */
+  postFilter(): Uint8Array;
+  /** The network's folded input, `[channel][frame][144]`. */
+  input(): Float32Array;
+  free(): void;
+}
+
+/** Final decoded samples `[offset, offset + length)`, planar. */
+export interface WasmChunk {
+  readonly offset: number;
+  readonly length: number;
+  readonly channels: number;
+  channel(index: number): Float32Array;
+  free(): void;
+}
+
+/** An HQ file decoded with its network outside the library. */
+export interface WasmHqSplitStream {
+  readonly sampleRate: number;
+  readonly channels: number;
+  readonly audioLength: number;
+  readonly isLoop: boolean;
+  readonly numCodebooks: number;
+  readonly layered: boolean;
+  readonly codedChannels: number;
+  readonly firstFrames: number;
+  readonly unitFrames: number;
+  readonly frameCount: number;
+  readonly framesDone: number;
+  readonly cx2Ms: number;
+  readonly postMs: number;
+  /** The next window of at most `maxFrames` frames, or undefined when every frame is planned. */
+  next(maxFrames: number): WasmHqWindow | undefined;
+  /** `head`: `[channel][frame][2050]`; `gains`: `[frame][1025]` per channel with the post-filter. */
+  push(head: Float32Array, gains: Float32Array): WasmChunk | undefined;
+  finish(): WasmChunk | undefined;
+  free(): void;
+}
+
+export interface WasmPkg {
   default(init: { module_or_path: string }): Promise<unknown>;
-  CodePages: new (bytes: Uint8Array, tables: WasmTables) => WasmCodePages;
+  CodePages: new (bytes: Uint8Array, tables: WasmTables, startSample: number) => WasmCodePages;
   Tables: new () => WasmTables;
+  HqNet: new (codebooks: Float32Array, contextFrames: number, postFilter: boolean) => WasmHqNet;
+  HqSplitStream: new (
+    net: WasmHqNet,
+    pico: Uint8Array,
+    layer: Uint8Array | undefined,
+    tables: WasmTables,
+    startSample: number,
+    raw: boolean,
+  ) => WasmHqSplitStream;
 }
 
 interface TableManifest {
@@ -99,8 +183,10 @@ async function fetchBytes(url: string): Promise<Uint8Array> {
 /** The cx2 decoder (WebAssembly) and the tables of one models folder. */
 export class Cx2Reader {
   private constructor(
-    private readonly pkg: WasmPkg,
-    private readonly tables: WasmTables,
+    /** The wasm-bindgen module (for the HQ engine: `HqNet`, `HqSplitStream`). */
+    readonly module: WasmPkg,
+    /** The loaded cx2 tables (for the HQ engine). */
+    readonly wasmTables: WasmTables,
     /** Hashes of the loaded tables. */
     readonly hashes: readonly string[],
   ) {}
@@ -108,12 +194,12 @@ export class Cx2Reader {
   private static readonly cache = new Map<string, Promise<Cx2Reader>>();
 
   /**
-   * Loads the module from `wasmUrl` (default `<modelsUrl>/cx2/`) and every
+   * Loads the module from `wasmUrl` (the folder of `picotone.js`, i.e. `.../pkg-st/`) and every
    * table `<modelsUrl>/cx2-tables.json` lists. Shared per URL pair.
    */
-  static load(modelsUrl: string, wasmUrl?: string): Promise<Cx2Reader> {
+  static load(modelsUrl: string, wasmUrl: string): Promise<Cx2Reader> {
     const base = new URL(modelsUrl.endsWith('/') ? modelsUrl : `${modelsUrl}/`, location.href).href;
-    const wasm = new URL(wasmUrl ?? 'cx2/', base).href;
+    const wasm = new URL(wasmUrl, location.href).href;
     const dir = wasm.endsWith('/') ? wasm : `${wasm}/`;
     const key = `${base} ${dir}`;
     let reader = Cx2Reader.cache.get(key);
@@ -139,27 +225,29 @@ export class Cx2Reader {
     return new Cx2Reader(pkg, tables, hashes);
   }
 
-  /** Opens a file's codes; pages are range-decoded as {@link PicoCodes} asks for them. */
-  open(bytes: Uint8Array, config: ModelConfig): PicoCodes {
+  /**
+   * Opens a file's codes for a decode from playable sample `startSample`; pages are range-decoded as
+   * {@link PicoCodes} asks for them, from the page that holds `plan.firstSegment`.
+   */
+  open(bytes: Uint8Array, config: ModelConfig, startSample = 0): PicoCodes {
     const header = parseHeader(bytes);
     if (header.model === 'dac44') {
-      throw new PicoError(
-        'this is an HQ (dac44) file; the WebGPU decoder has no HQ network yet, so decode it with the WebAssembly decoder (wasm/)',
-      );
+      throw new PicoError('this is an HQ (dac44) file: load the dac44 decoder (loadDecoder) for it');
     }
-    if (!this.tables.has(header.tableHash)) {
+    if (!this.wasmTables.has(header.tableHash)) {
       throw new PicoError(
         `this file was coded with cx2 table ${header.tableHash}, which cx2-tables.json does not list; ` +
-          'export that table next to the models (web/tools/export-weights.mjs)',
+          'export that table next to the models (wasm/tools/export-models.mjs)',
       );
     }
     let reader: WasmCodePages | null;
     try {
-      reader = new this.pkg.CodePages(bytes, this.tables);
+      reader = new this.module.CodePages(bytes, this.wasmTables, startSample);
     } catch (e) {
       throw new PicoError(e instanceof Error ? e.message : String(e));
     }
     const segmentFrames = (JSON.parse(reader.info) as { segmentFrames: number[] }).segmentFrames;
+    const plan = JSON.parse(reader.plan) as SeekPlan;
     const stride = header.stride > 0 ? header.stride : null;
     const geometry = segments(config, header.codedLength, stride);
     if (geometry.length !== segmentFrames.length || geometry.some((g, i) => g.frames !== segmentFrames[i])) {
@@ -167,10 +255,12 @@ export class Cx2Reader {
       throw new PicoError(`the file's segments do not match its length (${header.codedLength} samples)`);
     }
     const nq = header.numCodebooks;
-    // Decoded but not yet used: codes, frame-major, from `first` (a segment or frame index).
+    // Decoded but not yet used: codes, frame-major, from `first` (a segment or frame index). The first
+    // page read holds `plan.firstSegment` (the library drops the segments before it); the causal model
+    // always starts at frame 0.
     const queue: CodedSegment[] = [];
     let queued = new Uint16Array(0);
-    let first = 0;
+    let first = stride === null ? 0 : plan.firstSegment;
     const free = (): void => {
       reader?.free();
       reader = null;
@@ -216,6 +306,7 @@ export class Cx2Reader {
     };
     return {
       header,
+      plan,
       segmentFrames,
       segment(index) {
         if (index < first) throw new PicoError(`segment ${index} was already read`);

@@ -1,6 +1,6 @@
 // Peak WebAssembly memory of each decoder network in each build, by phase.
 //
-//   node test/memory.mjs [--only name,name] [--builds mt,st-fma,st] [--threads n]
+//   node test/memory.mjs [--only name,name] [--builds mt,st-fma,st] [--threads n] [--timeout-min 30]
 //
 // Each measurement runs in a fresh decoder worker (a fresh wasm instance), so
 // nothing else is in its memory. wasm memory never shrinks, so each figure is
@@ -21,6 +21,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer-core";
+import { withLock } from "../../web/tools/lock.mjs";
+import { CaseTimeout, closePage, startGuard, timeoutMin } from "../../web/tools/run-guard.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const wasmDir = resolve(here, "..");
@@ -32,6 +34,8 @@ const option = (name, fallback) => {
 };
 const only = option("--only", null)?.split(",") ?? null;
 const threads = Number(option("--threads", "0"));
+// Takes the lock (web/tools/lock.mjs); stops after --timeout-min (default 30) and a case after 300 s.
+let guard;
 
 const CASES = [
   { name: "hq_stereo_q9_30s", file: "hq_stereo_q9_30s" },
@@ -64,44 +68,56 @@ function startServer(extraArgs) {
 }
 
 const MiB = (bytes) => (bytes / 2 ** 20).toFixed(0).padStart(4);
-const browser = await puppeteer.launch({
-  executablePath: chrome,
-  headless: true,
-  args: ["--no-first-run", "--mute-audio"],
-  protocolTimeout: 600_000,
-});
 const results = [];
-try {
-  for (const variant of VARIANTS) {
-    const server = await startServer(variant.serverArgs);
-    try {
+let failed = false;
+await withLock(async () => {
+  guard = startGuard({ timeoutMin: timeoutMin(30) }); // the clock starts once the lock is held
+  const browser = await puppeteer.launch({
+    executablePath: chrome,
+    headless: true,
+    args: ["--no-first-run", "--mute-audio"],
+    protocolTimeout: 600_000,
+  });
+  guard.onAbort(() => browser.close());
+  try {
+    for (const variant of VARIANTS) {
+      const server = await startServer(variant.serverArgs);
+      guard.onAbort(() => server.child.kill());
       const page = await browser.newPage();
-      page.on("pageerror", (e) => console.log(`  [page error] ${e.message}`));
-      await page.goto(`${server.url}test.html`);
-      await page.waitForFunction("window.picotoneReady === true", { timeout: 30_000 });
-      console.log(`\n== ${variant.label}`);
-      for (const c of CASES) {
-        const r = await page.evaluate(
-          (file, options) => window.picotoneMemory(file, options),
-          c.file,
-          { build: variant.build, threads, relaxedSimd: variant.relaxed },
-        );
-        const phases = { ...r.model.loadMemory, loaded: r.model.memoryBytes, first: r.stats.firstChunkMemoryBytes, peak: r.stats.memoryBytes };
-        results.push({ variant: variant.label, case: c.name, threads: r.build.threads, speed: r.stats.speed, phases });
-        console.log(
-          `   ${c.name.padEnd(22)} ${r.build.kind} ${String(r.build.threads).padStart(2)} thr  ` +
-            Object.entries(phases).map(([k, v]) => `${k} ${MiB(v)}`).join("  ") +
-            `  MiB  (${r.stats.speed.toFixed(2)}x)`,
-        );
+      try {
+        page.on("pageerror", (e) => console.log(`  [page error] ${e.message}`));
+        await page.goto(`${server.url}test.html`);
+        await page.waitForFunction("window.picotoneReady === true", { timeout: 30_000 });
+        console.log(`\n== ${variant.label}`);
+        for (const c of CASES) {
+          const r = await guard.withCaseTimeout(
+            page.evaluate((file, options) => window.picotoneMemory(file, options), c.file, { build: variant.build, threads, relaxedSimd: variant.relaxed }),
+            `${variant.label} ${c.name}`,
+          );
+          const phases = { ...r.model.loadMemory, loaded: r.model.memoryBytes, first: r.stats.firstChunkMemoryBytes, peak: r.stats.memoryBytes };
+          results.push({ variant: variant.label, case: c.name, threads: r.build.threads, speed: r.stats.speed, phases });
+          console.log(
+            `   ${c.name.padEnd(22)} ${r.build.kind} ${String(r.build.threads).padStart(2)} thr  ` +
+              Object.entries(phases).map(([k, v]) => `${k} ${MiB(v)}`).join("  ") +
+              `  MiB  (${r.stats.speed.toFixed(2)}x)`,
+          );
+        }
+      } catch (e) {
+        if (!(e instanceof CaseTimeout)) throw e;
+        // A hung case: close its page (and skip the rest of this variant).
+        console.log(`   FAIL ${e.message}`);
+        failed = true;
+      } finally {
+        await closePage(page, browser);
+        server.child.kill();
       }
-      await page.close();
-    } finally {
-      server.child.kill();
     }
+  } finally {
+    await browser.close().catch(() => {});
   }
-} finally {
-  await browser.close();
-}
+}, { timeoutMin: timeoutMin(30) });
+guard.stop();
 const out = join(dir, "memory.json");
 writeFileSync(out, JSON.stringify(results, null, 2));
 console.log(`\nresults: ${out}`);
+process.exit(failed ? 1 : 0);

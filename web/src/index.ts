@@ -4,10 +4,15 @@
  * WebAssembly (bit-exact with the command line) and the EnCodec network runs on the GPU.
  *
  * ```ts
- * import { isWebGpuAvailable, PicotoneWebGpu, modelNameOf } from './picotone-webgpu/picotone-webgpu.js';
+ * import { isWebGpuAvailable, loadDecoder, modelNameOf } from './picotone-webgpu/picotone-webgpu.js';
  * const gpu = isWebGpuAvailable();
  * if (!gpu.available) useFallback(gpu.reason);
- * const model = await PicotoneWebGpu.load({ model: modelNameOf(bytes), baseUrl: '/static/picotone/models/', dtype: 'f16' });
+ * const model = await loadDecoder({
+ *   model: modelNameOf(bytes),
+ *   modelsUrl: '/static/picotone/models/',
+ *   wasmUrl: '/static/picotone/picotone/pkg-st/',
+ *   dtype: 'f16',
+ * });
  * const { sampleRate, channels } = await model.decode(bytes, { onChunk: (c) => play(c) });
  * ```
  */
@@ -20,6 +25,9 @@ export {
   PicotoneWebGpu,
   modelNameOf,
 } from './decoder.js';
+export { type GpuDecoder, loadDecoder } from './load.js';
+export { type HqDecodeOptions, type HqDecodedAudio, type HqStats, HqWebGpu } from './hq/engine.js';
+export { MAX_SLOTS, type Op, Recorder, gridGroups } from './recorder.js';
 export {
   type CodedSegment,
   type PicoCodes,

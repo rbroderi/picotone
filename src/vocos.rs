@@ -7,7 +7,7 @@
 //! `tools/export_vocos.py`:
 //!
 //! - **The input.** The codebook projections are folded into the embed conv
-//!   ([`crate::dac`]): 81 values per frame.
+//!   ([`crate::dac`]): 144 values per frame.
 //! - **The backbone.** A k7 conv to `dim` channels and a `LayerNorm`, then
 //!   `ConvNeXt` blocks: a depthwise k7 conv, `LayerNorm`, a Linear to `mlp`,
 //!   exact GELU, a Linear back, a per-channel layer scale, plus the input.
@@ -95,11 +95,198 @@ pub struct VocosDecoder {
     head_bias: Vec<f32>,
     /// The low-tier post-filter, when the weights have one.
     post_filter: Option<PostFilter>,
+    /// The inverse FFT, window and overlap-add.
+    synthesis: Synthesis,
+}
+
+/// From a head's output to samples.
+///
+/// The inverse real FFT, the Hann window and the overlap-add with "same"
+/// padding. It takes the head's raw output (`[frame][log-magnitudes of the
+/// bins, then phases]`), so a network run elsewhere (the WebGPU decoder)
+/// shares the final stage bit for bit.
+#[derive(Debug, Clone)]
+pub struct Synthesis {
+    n_fft: usize,
     fft: RealInverse,
     /// The Hann window over `n_fft` (the FFT's normalisation folded in).
     window: Vec<f32>,
     /// The squared Hann window, for the overlap-add envelope.
     window_sq: Vec<f32>,
+}
+
+impl Synthesis {
+    /// The synthesis for an `n_fft` that is a power of two (hop 512: 2048).
+    ///
+    /// # Errors
+    /// Fails when `n_fft` is not a power of two of at least 4.
+    pub fn new(n_fft: usize) -> Result<Self> {
+        let (window, window_sq) = hann_windows(n_fft);
+        Ok(Self {
+            n_fft,
+            fft: RealInverse::new(n_fft)?,
+            window,
+            window_sq,
+        })
+    }
+
+    /// Samples of `frames` spectra, `spec` being `[frame][re of the bins, then
+    /// im]`: `frames * 512` samples.
+    ///
+    /// # Errors
+    /// Fails when `spec` is not `frames` spectra long.
+    pub fn render(&self, spec: &[f32], frames: usize) -> Result<Vec<f32>> {
+        let width = self.n_fft + 2;
+        ensure!(
+            frames.checked_mul(width) == Some(spec.len()),
+            "{} spectrum values for {frames} frames of {width}",
+            spec.len()
+        );
+        Ok(self.render_with(
+            spec,
+            frames,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut fft::Scratch::new(),
+        ))
+    }
+
+    /// Bins per frame (`n_fft / 2 + 1`).
+    #[must_use]
+    pub const fn bins(&self) -> usize {
+        self.n_fft / 2 + 1
+    }
+
+    /// [`Synthesis::render`] over the caller's working memory.
+    fn render_with(
+        &self,
+        spec: &[f32],
+        frames: usize,
+        ola: &mut Vec<f32>,
+        frame: &mut Vec<f32>,
+        fft: &mut fft::Scratch,
+    ) -> Vec<f32> {
+        let (n_fft, bins) = (self.n_fft, self.n_fft / 2 + 1);
+        let width = 2 * bins;
+        if frames == 0 {
+            return Vec::new();
+        }
+        let ola = sized(ola, (frames - 1) * HOP + n_fft);
+        ola.fill(0.0);
+        let frame = sized(frame, n_fft);
+        let prof = crate::prof::scope("vocos istft", n_fft, HOP, frames);
+        for (t, s) in spec.chunks_exact(width).take(frames).enumerate() {
+            let (re, im) = s.split_at(bins);
+            self.fft.run(re, im, frame, fft);
+            for ((y, &v), &w) in ola[t * HOP..t * HOP + n_fft]
+                .iter_mut()
+                .zip(frame.iter())
+                .zip(&self.window)
+            {
+                *y += v * w;
+            }
+        }
+        prof.stop();
+        // "Same" padding: sample s is at s + pad of the overlap-add, divided
+        // by the squared windows that overlap there, added in frame order.
+        let _prof = crate::prof::scope("vocos istft", n_fft, HOP, frames);
+        let pad = (n_fft - HOP) / 2;
+        let mut y = vec![0.0_f32; frames * HOP];
+        for (s, v) in y.iter_mut().enumerate() {
+            let p = s + pad;
+            let first = (p + 1).saturating_sub(n_fft).div_ceil(HOP);
+            let last = (p / HOP).min(frames - 1);
+            let envelope = (first..=last).fold(0.0_f32, |e, u| e + self.window_sq[p - u * HOP]);
+            *v = ola[p] / envelope;
+        }
+        y
+    }
+
+    /// Samples of a head's raw output `[frame][n_fft + 2]` (the `exp` is not
+    /// taken yet: log-magnitudes, then phases) and, when the post-filter ran,
+    /// its raw gain output `[frame][bins]` (before `exp(tanh)`).
+    ///
+    /// # Errors
+    /// Fails when the lengths do not fit.
+    pub fn render_head(&self, head: &[f32], gains: Option<&[f32]>) -> Result<Vec<f32>> {
+        self.render_head_with(head, gains, &mut RenderScratch::new())
+    }
+
+    /// [`Synthesis::render_head`] over working memory kept between calls.
+    ///
+    /// # Errors
+    /// Fails when the lengths do not fit.
+    pub fn render_head_with(
+        &self,
+        head: &[f32],
+        gains: Option<&[f32]>,
+        scratch: &mut RenderScratch,
+    ) -> Result<Vec<f32>> {
+        let bins = self.n_fft / 2 + 1;
+        let width = 2 * bins;
+        ensure!(
+            head.len().is_multiple_of(width),
+            "the head's output is not a whole number of {width}-value frames"
+        );
+        let frames = head.len() / width;
+        if let Some(gains) = gains {
+            ensure!(
+                gains.len() == frames * bins,
+                "{} gain values for {frames} frames of {bins} bins",
+                gains.len()
+            );
+        }
+        let RenderScratch {
+            spec,
+            ola,
+            frame,
+            fft,
+        } = scratch;
+        let spec = sized(spec, frames * width);
+        for (row, s) in head.chunks_exact(width).zip(spec.chunks_exact_mut(width)) {
+            let (re, im) = s.split_at_mut(bins);
+            kernels::polar(&row[..bins], &row[bins..], re, im);
+        }
+        if let Some(gains) = gains {
+            apply_gains(spec, gains, bins);
+        }
+        Ok(self.render_with(spec, frames, ola, frame, fft))
+    }
+}
+
+/// Working memory of [`Synthesis::render_head_with`], kept between calls.
+#[derive(Debug, Default)]
+pub struct RenderScratch {
+    spec: Vec<f32>,
+    ola: Vec<f32>,
+    frame: Vec<f32>,
+    fft: fft::Scratch,
+}
+
+impl RenderScratch {
+    /// Empty buffers, sized on first use.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            spec: Vec::new(),
+            ola: Vec::new(),
+            frame: Vec::new(),
+            fft: fft::Scratch::new(),
+        }
+    }
+}
+
+/// Multiplies `spec` (`[frame][re of the bins, then im]`) by the post-filter's
+/// gains `exp(tanh(o))`, `o` being `[frame][bins]`.
+pub(crate) fn apply_gains(spec: &mut [f32], o: &[f32], bins: usize) {
+    for (o, s) in o.chunks_exact(bins).zip(spec.chunks_exact_mut(2 * bins)) {
+        let (re, im) = s.split_at_mut(bins);
+        for ((&o, re), im) in o.iter().zip(re).zip(im) {
+            let gain = (PF_GAIN_BOUND * o.tanh()).exp();
+            *re *= gain;
+            *im *= gain;
+        }
+    }
 }
 
 /// A PyTorch Linear `[out, in]` as a `[in, out]` matrix and bias, with an
@@ -352,16 +539,18 @@ impl PostFilter {
         (KERNEL / 2) * self.blocks.len()
     }
 
-    /// Filters `spec` (`[frame][re of the bins, then im]`) in place at tier
-    /// `q`, from the decoder's normalised hidden state `hidden`
-    /// (`[frames, decoder dim]`, before its final affine part). `x`, `h`,
-    /// `wide` and `tile` are working memory.
-    fn apply(
+    /// The post-filter's raw gain output `o` (`[frames][bins]`, before
+    /// `exp(tanh(o))`; [`apply_gains`] applies it) for `spec`
+    /// (`[frame][re of the bins, then im]`) at tier `q`, from the decoder's
+    /// normalised hidden state `hidden` (`[frames, decoder dim]`, before its
+    /// final affine part). `x`, `h`, `wide` and `tile` are working memory.
+    fn gains(
         &self,
-        spec: &mut [f32],
+        spec: &[f32],
         hidden: &[f32],
         q: usize,
         [x, h, wide, tile]: [&mut Vec<f32>; 4],
+        out: &mut [f32],
     ) -> Result<()> {
         let (dim, decoder_dim) = (self.dim, self.decoder_dim);
         let bins = self.head_bias.len();
@@ -400,18 +589,8 @@ impl PostFilter {
         }
         kernels::layer_norm_in_place(x, dim, EPS, None);
         let _prof = crate::prof::scope("postfilter head", dim, bins, frames);
-        for (x_tile, s_tile) in x.chunks(TILE * dim).zip(spec.chunks_mut(TILE * 2 * bins)) {
-            let rows = x_tile.len() / dim;
-            let o = sized(tile, rows * bins);
-            self.head.mul(x_tile, dim, Some(&self.head_bias), o)?;
-            for (o, s) in o.chunks_exact(bins).zip(s_tile.chunks_exact_mut(2 * bins)) {
-                let (re, im) = s.split_at_mut(bins);
-                for ((&o, re), im) in o.iter().zip(re).zip(im) {
-                    let gain = (PF_GAIN_BOUND * o.tanh()).exp();
-                    *re *= gain;
-                    *im *= gain;
-                }
-            }
+        for (x_tile, o_tile) in x.chunks(TILE * dim).zip(out.chunks_mut(TILE * bins)) {
+            self.head.mul(x_tile, dim, Some(&self.head_bias), o_tile)?;
         }
         Ok(())
     }
@@ -475,7 +654,6 @@ impl VocosDecoder {
         } else {
             None
         };
-        let (window, window_sq) = hann_windows(n_fft);
         Ok(Self {
             dim,
             mlp,
@@ -489,9 +667,7 @@ impl VocosDecoder {
             head,
             head_bias,
             post_filter,
-            fft: RealInverse::new(n_fft)?,
-            window,
-            window_sq,
+            synthesis: Synthesis::new(n_fft)?,
         })
     }
 
@@ -525,10 +701,25 @@ impl VocosDecoder {
         self.blocks.len()
     }
 
+    /// Bins per frame (the head gives `2 * bins` values).
+    #[must_use]
+    pub const fn bins(&self) -> usize {
+        self.synthesis.bins()
+    }
+
     /// Whether the weights include the low-tier post-filter.
     #[must_use]
     pub const fn has_post_filter(&self) -> bool {
         self.post_filter.is_some()
+    }
+
+    /// `ConvNeXt` blocks of the post-filter (0 without one).
+    #[must_use]
+    pub const fn post_filter_blocks(&self) -> usize {
+        match &self.post_filter {
+            Some(pf) => pf.blocks.len(),
+            None => 0,
+        }
     }
 
     /// Latent frames of context per side for an exact chunked decode.
@@ -595,25 +786,15 @@ impl VocosDecoder {
         })
     }
 
-    fn run(
+    /// The network up to the final `LayerNorm`: leaves each frame's hidden
+    /// state in `x` (`[frames][dim]`).
+    fn backbone(
         &self,
-        s: &mut Scratch,
+        [input, x, h, wide]: [&mut Vec<f32>; 4],
         codes: &[u16],
         num_codebooks: usize,
         frames: usize,
-    ) -> Result<Vec<f32>> {
-        let Scratch {
-            input,
-            x,
-            h,
-            wide,
-            head,
-            spec,
-            pf_x,
-            frame,
-            ola,
-            fft,
-        } = s;
+    ) -> Result<()> {
         let (dim, pad) = (self.dim, KERNEL / 2);
         let input = sized(input, (frames + 2 * pad) * FOLDED_INPUT);
         input.fill(0.0);
@@ -638,7 +819,98 @@ impl VocosDecoder {
             }
         }
         kernels::layer_norm_in_place(x, dim, EPS, None);
-        let (n_fft, bins) = (self.n_fft, self.n_fft / 2 + 1);
+        Ok(())
+    }
+
+    /// Whether the post-filter runs at `num_codebooks` per frame.
+    fn filters_at(&self, num_codebooks: usize) -> Option<&PostFilter> {
+        self.post_filter
+            .as_ref()
+            .filter(|_| (1..=POST_FILTER_MAX_Q).contains(&num_codebooks))
+    }
+
+    /// The head's raw output `[frames][2050]` (log-magnitudes of the 1025
+    /// bins, then phases) and, when the post-filter runs at `num_codebooks`,
+    /// its raw gain output `[frames][1025]` (before `exp(tanh)`), for `codes`
+    /// decoded as a whole file. [`Synthesis::render_head`] turns them into
+    /// the samples [`VocosDecoder::decode`] gives, bit for bit.
+    ///
+    /// # Errors
+    /// Fails when the codes do not fit the decoder.
+    pub fn head_outputs(
+        &self,
+        codes: &[u16],
+        num_codebooks: usize,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
+        dac::check_codes(codes, num_codebooks)?;
+        let frames = codes.len() / num_codebooks;
+        let post_filter = self.filters_at(num_codebooks);
+        if frames == 0 {
+            return Ok((Vec::new(), post_filter.map(|_| Vec::new())));
+        }
+        SCRATCH.with(|cell| {
+            let mut scratch = cell
+                .try_borrow_mut()
+                .context("the Vocos scratch is in use")?;
+            let Scratch {
+                input,
+                x,
+                h,
+                wide,
+                head,
+                spec,
+                pf_x,
+                ..
+            } = &mut *scratch;
+            self.backbone([input, x, h, wide], codes, num_codebooks, frames)?;
+            let (dim, bins) = (self.dim, self.n_fft / 2 + 1);
+            let width = 2 * bins;
+            let x = &x[..frames * dim];
+            let mut raw = vec![0.0_f32; frames * width];
+            for (x_tile, o_tile) in x.chunks(TILE * dim).zip(raw.chunks_mut(TILE * width)) {
+                self.head.mul(x_tile, dim, Some(&self.head_bias), o_tile)?;
+            }
+            let gains = match post_filter {
+                Some(pf) => {
+                    let spec = sized(spec, frames * width);
+                    for (row, s) in raw.chunks_exact(width).zip(spec.chunks_exact_mut(width)) {
+                        let (re, im) = s.split_at_mut(bins);
+                        kernels::polar(&row[..bins], &row[bins..], re, im);
+                    }
+                    let mut o = vec![0.0_f32; frames * bins];
+                    pf.gains(spec, x, num_codebooks, [pf_x, h, wide, head], &mut o)?;
+                    Some(o)
+                }
+                None => None,
+            };
+            Ok((raw, gains))
+        })
+    }
+
+    fn run(
+        &self,
+        s: &mut Scratch,
+        codes: &[u16],
+        num_codebooks: usize,
+        frames: usize,
+    ) -> Result<Vec<f32>> {
+        let Scratch {
+            input,
+            x,
+            h,
+            wide,
+            head,
+            spec,
+            pf_x,
+            pf_o,
+            frame,
+            ola,
+            fft,
+        } = s;
+        self.backbone([input, x, h, wide], codes, num_codebooks, frames)?;
+        let dim = self.dim;
+        let x = &x[..frames * dim];
+        let bins = self.n_fft / 2 + 1;
         let width = 2 * bins;
         // The spectrum of every frame, `[frame][re of the bins, then im]`.
         let spec = sized(spec, frames * width);
@@ -655,40 +927,12 @@ impl VocosDecoder {
                 }
             }
         }
-        if let Some(pf) = &self.post_filter
-            && (1..=POST_FILTER_MAX_Q).contains(&num_codebooks)
-        {
-            pf.apply(spec, x, num_codebooks, [pf_x, h, wide, head])?;
+        if let Some(pf) = self.filters_at(num_codebooks) {
+            let o = sized(pf_o, frames * bins);
+            pf.gains(spec, x, num_codebooks, [pf_x, h, wide, head], o)?;
+            apply_gains(spec, o, bins);
         }
-        let ola = sized(ola, (frames - 1) * HOP + n_fft);
-        ola.fill(0.0);
-        let frame = sized(frame, n_fft);
-        let prof = crate::prof::scope("vocos istft", n_fft, HOP, frames);
-        for (t, s) in spec.chunks_exact(width).enumerate() {
-            let (re, im) = s.split_at(bins);
-            self.fft.run(re, im, frame, fft);
-            for ((y, &v), &w) in ola[t * HOP..t * HOP + n_fft]
-                .iter_mut()
-                .zip(frame.iter())
-                .zip(&self.window)
-            {
-                *y += v * w;
-            }
-        }
-        prof.stop();
-        // "Same" padding: sample s is at s + pad of the overlap-add, divided
-        // by the squared windows that overlap there, added in frame order.
-        let _prof = crate::prof::scope("vocos istft", n_fft, HOP, frames);
-        let pad = (n_fft - HOP) / 2;
-        let mut y = vec![0.0_f32; frames * HOP];
-        for (s, v) in y.iter_mut().enumerate() {
-            let p = s + pad;
-            let first = (p + 1).saturating_sub(n_fft).div_ceil(HOP);
-            let last = (p / HOP).min(frames - 1);
-            let envelope = (first..=last).fold(0.0_f32, |e, u| e + self.window_sq[p - u * HOP]);
-            *v = ola[p] / envelope;
-        }
-        Ok(y)
+        Ok(self.synthesis.render_with(spec, frames, ola, frame, fft))
     }
 }
 
@@ -711,6 +955,7 @@ struct Scratch {
     head: Vec<f32>,
     spec: Vec<f32>,
     pf_x: Vec<f32>,
+    pf_o: Vec<f32>,
     frame: Vec<f32>,
     ola: Vec<f32>,
     fft: fft::Scratch,
@@ -726,6 +971,7 @@ impl Scratch {
             head: Vec::new(),
             spec: Vec::new(),
             pf_x: Vec::new(),
+            pf_o: Vec::new(),
             frame: Vec::new(),
             ola: Vec::new(),
             fft: fft::Scratch::new(),

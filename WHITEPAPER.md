@@ -17,7 +17,7 @@ picotone is a neural audio codec in safe Rust, written for one consumer: a local
 
 Both store their codes in **`.pico`** files: Ogg pages that each decode on their own, coded losslessly with
 **cx2**, an integer-only predictive model and range coder that gives the same bits on every CPU, in
-WebAssembly and on a GPU. Decoders run natively, in WebAssembly (both codecs), on WebGPU (EnCodec), and through
+WebAssembly and on a GPU. Decoders run natively, in WebAssembly and on WebGPU (both codecs), and through
 a C library in foobar2000 and FFmpeg.
 
 The EnCodec path has three changes to the stock codec:
@@ -225,8 +225,8 @@ lowers the gain around such samples, shared across channels, to a ceiling of 0.9
 - **Effect:** on the Boléro at q3 the 177 overs become 51 gain dips of at most −3.5 dB, 3.5 s in all; the other
   957 s are unchanged. q9 and q16 stay under the ceiling and are not touched.
 
-`player::Player`, the command line and both browser decoders apply it (the WebGPU decoder through a TypeScript
-port with the same f32 arithmetic). `picotone decode --no-limit --float` writes the decoder's raw output.
+`player::Player`, the command line and both browser decoders apply it (the WebGPU decoder applies it to HQ in
+WebAssembly, the same Rust code, and to EnCodec through a TypeScript port with the same f32 arithmetic). `picotone decode --no-limit --float` writes the decoder's raw output.
 
 ## 4. The segment overlap (EnCodec 48 kHz)
 
@@ -424,18 +424,43 @@ samples of a whole decode.
 
 ### 9.2 WebGPU (`web/`)
 
-A TypeScript and WGSL port of the EnCodec decoder, with f32 (about 120 dB SNR against the Rust decoder) or f16
-weights (59–69 dB, LSTM 1.4–1.7× faster). It does not play HQ files.
+The WebGPU decoder plays both codecs and seeks. It is a hybrid: the GPU runs only matrix products, layer norms
+and GELU, and every thresholded or stateful step is the Rust code, in WebAssembly, that the native decoder
+runs.
+
+- **HQ:** the GPU runs the Vocos network up to the head's raw output and the post-filter up to its raw gain
+  output (WGSL kernels). WebAssembly does the rest: cx2, the quantiser lookup, the spectrum (`polar`, the gain
+  `exp(tanh(o))`), the inverse FFT with window and overlap-add, mid/side and parametric stereo, the trimmer, the
+  declicker, the limiter, `.picol` layers and the seek arithmetic. It reads the same `dac44_vocos.safetensors`
+  as the WebAssembly decoder and folds the layer norms and scales at load, so no second weight file exists. The
+  GPU holds 114 MB, plus 18 MB per staging buffer.
+- **EnCodec:** a TypeScript and WGSL port of the network, with f32 or f16 weights (f16: 58.6–68.7 dB, LSTM
+  1.4–1.7× faster; HQ has f32 only). 48 kHz files decode in batches of up to 4 segments (the first a single
+  segment, for a quick start), with overlap-add on the GPU; 24 kHz files decode as one causal stream, 5 s at a
+  time. A seek restarts the 48 kHz model at the last segment no earlier segment overlaps, with a fresh
+  overlap-add.
 
 | Model | f32 | f16 |
 |---|---|---|
 | `encodec_24khz` | 46.5 MB | 23.2 MB |
 | `encodec_48khz` | 38.1 MB | 19.0 MB |
 
-48 kHz files decode in batches of up to 4 segments (the first a single segment, for a quick start), with
-overlap-add on the GPU; 24 kHz files decode as one causal stream, 5 s at a time. GPU memory is fixed per chunk
-(about 160 MB at 48 kHz). Speed: 10–21× real time at 48 kHz, 23–33× at 24 kHz (f32). The range decode runs in
-WebAssembly a page at a time, feeding the GPU; first audio arrives after 0.1–0.6 s.
+The engines run in a dedicated module worker (`gpu-worker.js`) that speaks the WebAssembly client's protocol, so
+`PicotoneDecoder.create({ backend })` takes `'wasm'` (the default), `'webgpu'` or `'auto'`. `'auto'` uses the GPU
+if it gets a hardware adapter and a device, else WebAssembly; after a device loss it ends the GPU worker and
+continues each running decode on WebAssembly from its first undelivered sample.
+
+Measured on an AMD Radeon 780M iGPU in Chrome on Windows, f32. Against the native decoder: HQ whole decodes
+114.3–117.7 dB, EnCodec 118.8–126.4 dB; the HQ head's raw output 124–128 dB and the post-filter's raw gains
+115–120 dB. Seeks are bit-identical to the same browser's whole decode (a seek under 4096 samples is gated on
+that and on its maximum error; the SNR is printed). The gate is 96 dB, under one 16-bit step; structural bugs
+land under 40 dB and half-precision weights at 58.6–68.7 dB. One window of one file (`ravel_bolero_fast_q3`, 0.1 s at
+783.3 s) is a cancellation spot where native, WebAssembly and GPU all differ: the GPU decode reaches 81.2 dB
+there and the shipping WebAssembly decoder 73.0 dB. The worker loads f32 weights unless asked for f16
+(EnCodec f16: 58.6–68.7 dB). Speed varies by about 20% between runs. Through the worker, HQ stereo (30 s, q5 and
+q9) runs 33–45× real time with a first chunk after 63–78 ms, and 82–100 ms after a seek at q9 (up to about
+330 ms at q5); EnCodec 48 kHz stereo runs 32–41×, first chunk 83–89 ms, 124–149 ms after a seek to 37%. The range decode runs in WebAssembly a page at a time,
+feeding the GPU.
 
 ### 9.3 Secure contexts
 
@@ -468,7 +493,9 @@ FFmpeg built with them is GPLv3.
   decode slower.
 - **Layers:** `.picol` exists for HQ files only, and a playing file picks up its layer by restarting at its
   position, not inside one decode.
-- **WebGPU:** no HQ decoding and no seeking.
+- **WebGPU:** only Chrome on Windows with an AMD adapter is verified; `'auto'` falls back to WebAssembly
+  only when the GPU worker fails to start; a browser that does give WebGPU in workers runs the GPU path, which
+  is untested outside this setup. Device loss and the Cache Storage path are not exercised on real hardware.
 - **Thread scaling:** 16 threads give only about 2.6× over one thread on the test laptop.
 - **Listening:** quality decisions are made by ear, informally; the figures here are metrics against the
   source.

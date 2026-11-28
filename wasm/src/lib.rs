@@ -10,19 +10,24 @@
 //! network, in the same integer Rust code as the native decoder, so the codes
 //! are bit-identical on every machine.
 //!
-//! [`readCodes`](read_codes) decodes only the codes of an EnCodec file (for
-//! the WebGPU decoder, which runs the network on the GPU).
+//! [`readCodes`](read_codes) and [`CodePages`] decode only the codes of an
+//! EnCodec file (for the WebGPU decoder, which runs the network on the GPU).
+//! [`HqSplitStream`] does the same for an HQ file: the library plans windows
+//! of network input and turns the network's output into samples, while the
+//! network itself runs outside.
 //!
 //! The decode is the library's [`Player`], shared with the native player
 //! plugin: its output equals a whole-file decode bit for bit, and memory
 //! depends on the chunk size, not on the file length.
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use picotone::dac;
+use picotone::hqstream::HqDecoder as _;
+use picotone::limiter;
 use picotone::model::Encodec;
 use picotone::nn::Seq;
 use picotone::pico::{self, ChannelLayout, Codec, DacInfo, DacStream, Info};
-use picotone::player::{self, HQ_MODEL, Net, Pages, Player};
+use picotone::player::{self, ExternalHq, HQ_MODEL, Net, Pages, Player, SplitPlayer};
 use picotone::vocos::{self, VocosDecoder};
 use picotone::weights::Weights;
 use wasm_bindgen::prelude::*;
@@ -202,9 +207,7 @@ fn dac_info_json(info: &DacInfo) -> serde_json::Value {
 /// Refuses HQ files on the codes-only (WebGPU) paths.
 fn ensure_encodec(bytes: &[u8]) -> Result<()> {
     if pico::codec_of(bytes)? == Codec::Dac44 {
-        bail!(
-            "HQ files decode only through Decoder.open (the WebGPU decoder has no HQ network yet)"
-        );
+        bail!("HQ files have no EnCodec codes: decode them through HqSplitStream or Decoder.open");
     }
     Ok(())
 }
@@ -298,37 +301,76 @@ pub fn read_codes(pico_bytes: &[u8], tables: &Tables) -> Result<Codes, JsError> 
 #[derive(Debug)]
 pub struct CodePages {
     info: String,
+    plan: String,
     pages: Pages,
+    /// Segments (frames, for the causal model) of the first page to drop: a
+    /// seek into the page.
+    skip: usize,
+    /// The page the first read is of.
+    first_page: usize,
 }
 
 #[wasm_bindgen]
 impl CodePages {
-    /// Parses a `.pico` file and finds its table; decodes nothing yet.
+    /// Parses a `.pico` file and finds its table; decodes nothing yet. The
+    /// first page read is the one that holds the segment a decode starting at
+    /// playable sample `start_sample` needs (see [`CodePages::plan`]); with 0
+    /// it is the first page.
     ///
     /// # Errors
-    /// Fails when the file is malformed or its table is not in `tables`.
+    /// Fails when the file is malformed, its table is not in `tables`, or
+    /// `start_sample` is past the end.
     #[wasm_bindgen(constructor)]
-    pub fn new(pico_bytes: &[u8], tables: &Tables) -> Result<Self, JsError> {
-        Self::open(pico_bytes, tables).map_err(|e| to_js(&e))
+    pub fn new(pico_bytes: &[u8], tables: &Tables, start_sample: usize) -> Result<Self, JsError> {
+        Self::open(pico_bytes, tables, start_sample).map_err(|e| to_js(&e))
     }
 
-    fn open(bytes: &[u8], tables: &Tables) -> Result<Self> {
+    fn open(bytes: &[u8], tables: &Tables, start_sample: usize) -> Result<Self> {
         ensure_encodec(bytes)?;
         let stream = pico::Stream::parse(bytes)?;
         let table = tables.inner.for_stream(&stream.info)?;
+        let playable = stream.info.playable_samples();
+        ensure!(
+            start_sample < playable,
+            "start sample {start_sample} is past the end ({playable} samples)"
+        );
+        // The limiter reads LOOKBACK samples before the first one it returns.
+        let pre_roll = start_sample.min(limiter::LOOKBACK);
+        let seek = player::encodec_seek(&stream, start_sample - pre_roll)?;
         let mut info = info_json(&stream.info);
         info["segmentFrames"] = serde_json::json!(stream.segment_frames);
+        let plan = serde_json::json!({
+            "preRoll": pre_roll,
+            "firstSegment": seek.first_segment,
+            "rawStart": seek.raw_start,
+            "trimPreSkip": seek.trim_pre_skip,
+            "trimLength": seek.trim_length,
+            "trimLoop": seek.trim_looped,
+            "drop": seek.drop,
+        });
+        let mut pages = Pages::new(stream, table, now_ms);
+        pages.start_at(seek.first_page);
         Ok(Self {
             info: info.to_string(),
-            pages: Pages::new(stream, table, now_ms),
+            plan: plan.to_string(),
+            pages,
+            skip: seek.skip,
+            first_page: seek.first_page,
         })
     }
 
     fn next_page(&mut self) -> Result<Option<Codes>> {
-        Ok(self.pages.next_page()?.map(|frames| Codes {
-            info: String::new(),
-            scales: frames.iter().filter_map(|f| f.scale).collect(),
-            values: frames.into_iter().flat_map(|f| f.codes).collect(),
+        let skip = std::mem::take(&mut self.skip);
+        Ok(self.pages.next_page()?.map(|frames| {
+            let frames = &frames[skip.min(frames.len())..];
+            Codes {
+                info: String::new(),
+                scales: frames.iter().filter_map(|f| f.scale).collect(),
+                values: frames
+                    .iter()
+                    .flat_map(|f| f.codes.iter().copied())
+                    .collect(),
+            }
         }))
     }
 
@@ -339,7 +381,21 @@ impl CodePages {
         self.info.clone()
     }
 
-    /// Ogg pages holding codes.
+    /// How a decode from the start sample runs, as JSON: `{"preRoll",
+    /// "firstSegment", "rawStart", "trimPreSkip", "trimLength", "trimLoop",
+    /// "drop"}`. The codes start at segment `firstSegment` (coded sample
+    /// `rawStart`). The decoded samples go through a trimmer made with
+    /// `trimPreSkip`, `trimLength` and `trimLoop`, then the first `drop` are
+    /// removed, then the limiter runs and its first `preRoll` samples are
+    /// dropped: the first one left is the start sample.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn plan(&self) -> String {
+        self.plan.clone()
+    }
+
+    /// Ogg pages [`nextPage`](Self::decode_next) yields: from the page the
+    /// start sample needs to the last (all of them for a start at 0).
     #[wasm_bindgen(getter, js_name = pageCount)]
     #[must_use]
     #[expect(
@@ -347,7 +403,7 @@ impl CodePages {
         reason = "wasm_bindgen cannot export const fns"
     )]
     pub fn page_count(&self) -> usize {
-        self.pages.stream().pages.len()
+        self.pages.stream().pages.len() - self.first_page
     }
 
     /// The next page's codes (its segments, or for the causal model its
@@ -759,6 +815,373 @@ impl Chunk {
     }
 }
 
+/// Values per frame of the HQ head's raw output: log-magnitudes, then phases,
+/// of the 1025 bins.
+const HEAD_WIDTH: usize = 2 * BINS;
+/// Frequency bins of the HQ synthesis (a 2048-point transform).
+const BINS: usize = 2 * dac::HOP + 1;
+
+/// The HQ network as the library sees it when it runs outside.
+///
+/// It holds the codebooks that fold codes into network input and the frames
+/// of context the network needs. It lives as long as the module instance,
+/// like [`Decoder`]; `free()` releases only the handle.
+#[wasm_bindgen]
+#[derive(Debug, Clone, Copy)]
+pub struct HqNet {
+    inner: &'static ExternalHq,
+    post_filter: bool,
+}
+
+impl HqNet {
+    fn create(codebooks: &[f32], context_frames: usize, post_filter: bool) -> Result<Self> {
+        let net = ExternalHq::new(codebooks.to_vec(), context_frames)?;
+        Ok(Self {
+            inner: Box::leak(Box::new(net)),
+            post_filter,
+        })
+    }
+}
+
+#[wasm_bindgen]
+impl HqNet {
+    /// A network with `codebooks` (`[16][1024][8]`, the weight file's
+    /// `codebooks` tensor) and `context_frames` frames of context per side.
+    /// `post_filter`: whether it has a post-filter.
+    ///
+    /// # Errors
+    /// Fails when `codebooks` is not 16 x 1024 x 8 values.
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        codebooks: &[f32],
+        context_frames: usize,
+        post_filter: bool,
+    ) -> Result<Self, JsError> {
+        Self::create(codebooks, context_frames, post_filter).map_err(|e| to_js(&e))
+    }
+
+    /// The hash of the codebooks as 16 hex digits, as a file's
+    /// `codebookHash`.
+    #[wasm_bindgen(getter, js_name = codebookHash)]
+    #[must_use]
+    pub fn codebook_hash(&self) -> String {
+        format!("{:016x}", self.inner.codebook_hash())
+    }
+}
+
+/// The frames the network decodes next, as if they were a whole file.
+#[wasm_bindgen]
+#[derive(Debug)]
+pub struct HqWindow {
+    start: usize,
+    frames: usize,
+    codebooks: Vec<u32>,
+    post_filter: Vec<u8>,
+    input: Vec<f32>,
+}
+
+#[wasm_bindgen]
+#[expect(
+    clippy::missing_const_for_fn,
+    reason = "wasm_bindgen cannot export const fns"
+)]
+impl HqWindow {
+    /// The window's first frame, counted from the file's first frame (the
+    /// codes it uses are those of frames `start..start + frames`).
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn start(&self) -> usize {
+        self.start
+    }
+
+    /// Frames in the window.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// Coded channels (1 for mono and parametric stereo, else 2).
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn channels(&self) -> usize {
+        self.codebooks.len()
+    }
+
+    /// Codebooks per frame, per coded channel.
+    #[must_use]
+    pub fn codebooks(&self) -> Vec<u32> {
+        self.codebooks.clone()
+    }
+
+    /// Per coded channel, 1 when the post-filter runs on it, else 0.
+    #[wasm_bindgen(js_name = postFilter)]
+    #[must_use]
+    pub fn post_filter(&self) -> Vec<u8> {
+        self.post_filter.clone()
+    }
+
+    /// The network's folded input, `[channel][frame][144]`.
+    #[must_use]
+    pub fn input(&self) -> Vec<f32> {
+        self.input.clone()
+    }
+}
+
+/// An HQ `.pico` file decoded with its network outside the library.
+///
+/// The library plans windows of input, the caller runs the network on them,
+/// and [`HqSplitStream::push`] turns its output into samples. The samples
+/// equal those of [`Stream`] bit for bit when the network's output equals the
+/// library's own.
+#[wasm_bindgen]
+#[derive(Debug)]
+pub struct HqSplitStream {
+    player: SplitPlayer,
+}
+
+impl HqSplitStream {
+    fn open(
+        net: &HqNet,
+        bytes: &[u8],
+        layer: Option<&[u8]>,
+        tables: &Tables,
+        start_sample: usize,
+        raw: bool,
+    ) -> Result<Self> {
+        let player = SplitPlayer::open(
+            net.inner,
+            net.post_filter,
+            bytes,
+            layer,
+            &tables.inner,
+            start_sample,
+            raw,
+            now_ms,
+        )?;
+        Ok(Self { player })
+    }
+
+    fn next_window(&mut self, max_frames: usize) -> Result<Option<HqWindow>> {
+        let Some(window) = self.player.plan(max_frames)? else {
+            return Ok(None);
+        };
+        let mut input = Vec::with_capacity(window.channels.iter().map(|c| c.input.len()).sum());
+        let mut codebooks = Vec::new();
+        let mut post_filter = Vec::new();
+        for channel in &window.channels {
+            codebooks.push(u32::try_from(channel.num_codebooks)?);
+            post_filter.push(u8::from(channel.post_filter));
+            input.extend_from_slice(&channel.input);
+        }
+        Ok(Some(HqWindow {
+            start: window.start,
+            frames: window.frames,
+            codebooks,
+            post_filter,
+            input,
+        }))
+    }
+
+    fn push_output(&mut self, head: &[f32], gains: &[f32]) -> Result<Option<Chunk>> {
+        // The shape comes from the player's own queue, so the two cannot
+        // fall out of step after an error.
+        let (frames, flags) = self
+            .player
+            .waiting_window()
+            .context("no window is waiting for the network's output")?;
+        let (per_head, per_gain) = (frames * HEAD_WIDTH, frames * BINS);
+        let filtered = flags.iter().filter(|&&f| f).count();
+        ensure!(
+            frames > 0 && head.len() == flags.len() * per_head,
+            "{} head values; the window has {} channels of {frames} frames of {HEAD_WIDTH}",
+            head.len(),
+            flags.len()
+        );
+        ensure!(
+            gains.len() == filtered * per_gain,
+            "{} gain values; the window has {filtered} post-filter channels of {frames} frames of {BINS}",
+            gains.len()
+        );
+        let heads: Vec<&[f32]> = head.chunks_exact(per_head).collect();
+        let mut rest = gains;
+        let gains: Vec<Option<&[f32]>> = flags
+            .iter()
+            .map(|&filtered| {
+                filtered.then(|| {
+                    let (own, tail) = rest.split_at(per_gain);
+                    rest = tail;
+                    own
+                })
+            })
+            .collect();
+        let chunk = self.player.supply(&heads, &gains)?;
+        Ok(chunk.map(|chunk| planar_chunk(chunk.offset, &chunk.audio)))
+    }
+}
+
+#[wasm_bindgen]
+#[expect(
+    clippy::missing_const_for_fn,
+    reason = "wasm_bindgen cannot export const fns"
+)]
+impl HqSplitStream {
+    /// Parses an HQ `.pico` file (and its enhancement layer `layer`, if any)
+    /// for `net`; the first returned sample is playable sample
+    /// `start_sample`. `raw` runs neither the declicker nor the limiter and
+    /// starts exactly at `start_sample` (for measurements).
+    ///
+    /// # Errors
+    /// Fails when the file is malformed, not an HQ file, coded with other
+    /// codebooks or another table than `net` and `tables` hold, or
+    /// `start_sample` is past the end; also when the layer is not the file's.
+    /// The caller then opens the file alone.
+    #[wasm_bindgen(constructor)]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "wasm_bindgen passes an optional buffer by value"
+    )]
+    pub fn new(
+        net: &HqNet,
+        pico_bytes: &[u8],
+        layer: Option<Box<[u8]>>,
+        tables: &Tables,
+        start_sample: usize,
+        raw: bool,
+    ) -> Result<Self, JsError> {
+        Self::open(net, pico_bytes, layer.as_deref(), tables, start_sample, raw)
+            .map_err(|e| to_js(&e))
+    }
+
+    /// Output sample rate in Hz (44 100).
+    #[wasm_bindgen(getter, js_name = sampleRate)]
+    #[must_use]
+    pub fn sample_rate(&self) -> usize {
+        self.player.sample_rate()
+    }
+
+    /// Output channel count.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn channels(&self) -> usize {
+        self.player.channels()
+    }
+
+    /// Audio length in samples per channel, after the pre-skip and end trim.
+    #[wasm_bindgen(getter, js_name = audioLength)]
+    #[must_use]
+    pub fn audio_length(&self) -> usize {
+        self.player.audio_length()
+    }
+
+    /// Whether the file is a seamless loop.
+    #[wasm_bindgen(getter, js_name = isLoop)]
+    #[must_use]
+    pub fn is_loop(&self) -> bool {
+        self.player.is_loop()
+    }
+
+    /// The largest codebook count of any coded channel (the layer counted).
+    #[wasm_bindgen(getter, js_name = numCodebooks)]
+    #[must_use]
+    pub fn num_codebooks(&self) -> usize {
+        self.player.num_codebooks()
+    }
+
+    /// Whether an enhancement layer is attached.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn layered(&self) -> bool {
+        self.player.is_layered()
+    }
+
+    /// Coded channels (one for mono and parametric stereo).
+    #[wasm_bindgen(getter, js_name = codedChannels)]
+    #[must_use]
+    pub fn coded_channels(&self) -> usize {
+        self.player.coded_channels()
+    }
+
+    /// Frames the first window should cover so that the first chunk is not
+    /// empty. Correctness does not depend on it.
+    #[wasm_bindgen(getter, js_name = firstFrames)]
+    #[must_use]
+    pub fn first_frames(&self) -> usize {
+        self.player.first_frames()
+    }
+
+    /// Frames per page.
+    #[wasm_bindgen(getter, js_name = unitFrames)]
+    #[must_use]
+    pub fn unit_frames(&self) -> usize {
+        self.player.unit_frames()
+    }
+
+    /// Frames this stream decodes.
+    #[wasm_bindgen(getter, js_name = frameCount)]
+    #[must_use]
+    pub fn frame_count(&self) -> usize {
+        self.player.frames_total()
+    }
+
+    /// Frames whose network output has been pushed.
+    #[wasm_bindgen(getter, js_name = framesDone)]
+    #[must_use]
+    pub fn frames_done(&self) -> usize {
+        self.player.frames_done()
+    }
+
+    /// Milliseconds the cx2 (entropy) decode has taken so far.
+    #[wasm_bindgen(getter, js_name = cx2Ms)]
+    #[must_use]
+    pub fn cx2_ms(&self) -> f64 {
+        self.player.cx2_ms()
+    }
+
+    /// Milliseconds everything else in the library has taken so far (the
+    /// folded input, synthesis, stereo, trim, declicker, limiter).
+    #[wasm_bindgen(getter, js_name = postMs)]
+    #[must_use]
+    pub fn post_ms(&self) -> f64 {
+        self.player.post_ms()
+    }
+
+    /// The next window of at most `max_frames` frames beyond its context, or
+    /// `undefined` once every frame is planned. Up to two may be out at once;
+    /// their output is pushed in the order they were handed out.
+    ///
+    /// # Errors
+    /// Fails when a page is damaged or missing.
+    pub fn next(&mut self, max_frames: usize) -> Result<Option<HqWindow>, JsError> {
+        self.next_window(max_frames).map_err(|e| to_js(&e))
+    }
+
+    /// Takes the network's output for the oldest window: `head` is
+    /// `[channel][frame][2050]` (the head's raw output) and `gains` is
+    /// `[frame][1025]` (the post-filter's raw output) for each channel whose
+    /// window has the post-filter, in channel order. Returns the samples that
+    /// became final, if any.
+    ///
+    /// # Errors
+    /// Fails when no window is waiting or a length does not fit. A rejected
+    /// push leaves the window waiting.
+    pub fn push(&mut self, head: &[f32], gains: &[f32]) -> Result<Option<Chunk>, JsError> {
+        self.push_output(head, gains).map_err(|e| to_js(&e))
+    }
+
+    /// After `next` returned `undefined` and every window was pushed: the
+    /// samples still held back, then `undefined`.
+    ///
+    /// # Errors
+    /// Fails when windows are still waiting or frames are left to plan.
+    pub fn finish(&mut self) -> Result<Option<Chunk>, JsError> {
+        self.player
+            .finish()
+            .map(|chunk| chunk.map(|chunk| planar_chunk(chunk.offset, &chunk.audio)))
+            .map_err(|e| to_js(&e))
+    }
+}
+
 fn to_js(error: &anyhow::Error) -> JsError {
     JsError::new(&format!("{error:#}"))
 }
@@ -909,7 +1332,8 @@ mod tests {
             );
             assert_eq!(mismatches, 0, "start {start} max_units {max_units}");
         }
-        check_codes_only(&bytes, &tables, &frames)
+        check_codes_only(&bytes, &tables, &frames)?;
+        check_code_seeks(model, &bytes, &tables, &frames, &whole)
     }
 
     /// The codes-only paths (whole file and page at a time) give the encoder's codes.
@@ -919,7 +1343,7 @@ mod tests {
             .flat_map(|f| f.codes.iter().copied())
             .collect();
         assert_eq!(codes_of(bytes, tables)?.values, all);
-        let mut reader = CodePages::open(bytes, tables)?;
+        let mut reader = CodePages::open(bytes, tables, 0)?;
         let mut paged = Vec::new();
         let mut count = 0;
         while let Some(page) = reader.next_page()? {
@@ -928,6 +1352,104 @@ mod tests {
         }
         assert_eq!(count, reader.page_count());
         assert_eq!(paged, all);
+        Ok(())
+    }
+
+    /// A reader started at a playable sample gives the encoder's codes from
+    /// the plan's first segment on, and a plan that matches the library's.
+    fn check_code_seeks(
+        model: &Encodec,
+        bytes: &[u8],
+        tables: &Tables,
+        frames: &[EncodedFrame],
+        whole: &Seq,
+    ) -> Result<()> {
+        let len = whole.len();
+        let channels = whole.channels();
+        let rate = model.config().sampling_rate;
+        let stream = pico::Stream::parse(bytes)?;
+        let strided = stream.info.stride.is_some() && !stream.info.looped;
+        let mut later_start = false;
+        for start in [0, 1, 2425, 2426, len / 3, len / 2 + 7, len - 1] {
+            let mut reader = CodePages::open(bytes, tables, start)?;
+            let plan: serde_json::Value = serde_json::from_str(&reader.plan)?;
+            let pre_roll = start.min(limiter::LOOKBACK);
+            let seek = player::encodec_seek(&stream, start - pre_roll)?;
+            assert_eq!(plan["preRoll"], pre_roll);
+            assert_eq!(plan["firstSegment"], seek.first_segment);
+            assert_eq!(plan["rawStart"], seek.raw_start);
+            assert_eq!(plan["trimPreSkip"], seek.trim_pre_skip);
+            assert_eq!(plan["trimLength"], seek.trim_length);
+            assert_eq!(plan["trimLoop"], seek.trim_looped);
+            assert_eq!(plan["drop"], seek.drop);
+            later_start |= seek.first_segment > 0;
+            let want: Vec<u16> = frames
+                .iter()
+                .skip(seek.first_segment)
+                .flat_map(|f| f.codes.iter().copied())
+                .collect();
+            let want_scales: Vec<f32> = frames
+                .iter()
+                .skip(seek.first_segment)
+                .filter_map(|f| f.scale)
+                .collect();
+            let (mut got, mut scales) = (Vec::new(), Vec::new());
+            let mut pages = 0;
+            while let Some(page) = reader.next_page()? {
+                got.extend(page.values);
+                scales.extend(page.scales);
+                pages += 1;
+            }
+            assert_eq!(got, want, "start {start}");
+            assert_eq!(scales, want_scales, "start {start}");
+            assert_eq!(pages, reader.page_count(), "start {start}");
+            // The samples the plan describes, decoded from those codes, are
+            // the whole decode from the start sample on.
+            if stream.info.stride.is_some() {
+                let mut segments = Vec::new();
+                let mut at = 0;
+                let mut scales = want_scales.iter();
+                for &n in &stream.segment_frames[seek.first_segment..] {
+                    let count = n * stream.info.num_codebooks;
+                    segments.push(EncodedFrame {
+                        scale: scales.next().copied(),
+                        num_codebooks: stream.info.num_codebooks,
+                        codes: got[at..at + count].to_vec(),
+                    });
+                    at += count;
+                }
+                let raw_length = stream.info.audio_length - seek.raw_start;
+                let mut acc = model.overlap_add_with(stream.info.segmenting())?;
+                let mut parts = Vec::new();
+                for segment in &model.decode_segments(&segments)? {
+                    parts.push(acc.push(segment)?);
+                }
+                parts.push(acc.finish(raw_length)?);
+                let raw = Seq::concat(parts)?;
+                let mut cut = Trimmer::new(
+                    seek.trim_pre_skip,
+                    seek.trim_length,
+                    seek.trim_looped,
+                    rate,
+                    channels,
+                )?;
+                let kept = cut.push(&raw)?;
+                cut.finish()?;
+                let kept = kept.slice_rows(seek.drop.min(kept.len()), kept.len());
+                let mut gate = limiter::Limiter::new(channels);
+                let limited = Seq::concat(vec![gate.push(&kept)?, gate.finish()?])?;
+                let out = limited.slice_rows(pre_roll, limited.len());
+                assert_eq!(out.len(), len - start, "start {start}");
+                let same = out
+                    .data()
+                    .iter()
+                    .zip(&whole.data()[start * channels..])
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "start {start}: decoded samples differ");
+            }
+        }
+        assert!(!strided || later_start, "no start began at a later segment");
+        assert!(CodePages::open(bytes, tables, len).is_err());
         Ok(())
     }
 
@@ -1011,6 +1533,7 @@ mod tests {
     /// tables, the streamed decode (equal to the library's whole-stream
     /// decode) and the refusals. The decoder is the small Vocos fixture.
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one walk through the bindings")]
     fn hq_stream_decodes_through_the_bindings() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let weights = std::fs::read(root.join("tests/data/vocos_tiny.safetensors"))?;
@@ -1055,7 +1578,8 @@ mod tests {
         let spans = info.pages();
         let params = picotone::pstereo::analyse(&left, &right, &spans, cfg);
         let pages = picotone::pstereo::write_pages(&params, &spans, cfg);
-        let bytes = pico::write_dac_parametric(&info, &table, &[codes], &pages)?;
+        let bytes =
+            pico::write_dac_parametric(&info, &table, std::slice::from_ref(&codes), &pages)?;
 
         let header = header_json(&bytes)?;
         assert_eq!(header["model"], HQ_MODEL);
@@ -1064,7 +1588,7 @@ mod tests {
         assert_eq!(header["layout"], "parametric");
         assert_eq!(header["audioLength"], info.playable_samples());
         assert!(codes_of(&bytes, &tables).is_err());
-        assert!(CodePages::open(&bytes, &tables).is_err());
+        assert!(CodePages::open(&bytes, &tables, 0).is_err());
 
         let whole = HqStream::new(DacStream::parse(&bytes)?, &table, hq, 0)?.decode_rest()?;
         let total = info.playable_samples();
@@ -1087,10 +1611,200 @@ mod tests {
             assert_eq!(stream.player.units_done(), stream.player.unit_count());
             assert!(stream.cx2_ms() > 0.0 && stream.network_ms() > 0.0);
         }
+        // The same file with the network outside: `HqSplitStream` fed by the
+        // library's own head outputs.
+        let tensors = Weights::from_bytes(&weights)?;
+        let books = tensors.get("codebooks", &[16, 1024, 8])?;
+        let vocos = VocosDecoder::from_weights(&tensors)?;
+        let net = HqNet::create(&books, vocos.receptive_field(), false)?;
+        assert_eq!(net.codebook_hash(), format!("{:016x}", hq.codebook_hash()));
+        assert!(HqNet::create(&books[1..], 29, false).is_err());
+        for start in [0, total / 3] {
+            for max_frames in [80, 37] {
+                let mut stream = HqSplitStream::open(&net, &bytes, None, &tables, start, false)?;
+                assert_eq!((stream.channels(), stream.player.coded_channels()), (2, 1));
+                assert_eq!(stream.player.sample_rate(), 44_100);
+                let mut covered = start;
+                let mut check = |chunk: Option<Chunk>| {
+                    let Some(chunk) = chunk else {
+                        return;
+                    };
+                    assert_eq!(chunk.offset, covered, "chunks must be contiguous");
+                    for c in 0..2 {
+                        for t in 0..chunk.length {
+                            let want = whole.data()[(chunk.offset + t) * 2 + c];
+                            assert_eq!(
+                                chunk.planar[c * chunk.length + t].to_bits(),
+                                want.to_bits()
+                            );
+                        }
+                    }
+                    covered += chunk.length;
+                };
+                // A first window of `first_frames` already gives audio.
+                let mut first = true;
+                while let Some(window) = stream.next_window(if first {
+                    stream.player.first_frames()
+                } else {
+                    max_frames
+                })? {
+                    let n = usize::try_from(window.codebooks[0])?;
+                    assert_eq!((window.codebooks.len(), n), (1, 9));
+                    assert_eq!(window.input.len(), window.frames * 144);
+                    assert_eq!(window.post_filter, [0]);
+                    let codes = &codes[window.start * n..(window.start + window.frames) * n];
+                    let (head, gains) = vocos.head_outputs(codes, n)?;
+                    assert!(gains.is_none());
+                    // Wrong lengths are refused and leave the window waiting.
+                    assert!(stream.push_output(&head[1..], &[]).is_err());
+                    assert!(stream.push_output(&head, &[0.0]).is_err());
+                    let chunk = stream.push_output(&head, &[])?;
+                    assert!(!first || chunk.is_some(), "first window gave no audio");
+                    first = false;
+                    check(chunk);
+                }
+                assert!(stream.push_output(&[], &[]).is_err());
+                while let Some(chunk) = stream.player.finish()? {
+                    check(Some(planar_chunk(chunk.offset, &chunk.audio)));
+                }
+                assert_eq!(covered, total, "start {start} max_frames {max_frames}");
+                assert_eq!(stream.frames_done(), stream.frame_count());
+            }
+        }
         // An EnCodec decoder refuses the file.
         let model: &'static Encodec =
             Box::leak(Box::new(ModelKind::Stereo48k.load(&root.join("weights"))?));
         assert!(Stream::new(Net::Encodec(model), &bytes, None, &tables, 0).is_err());
+        Ok(())
+    }
+
+    /// `bytes` through `HqSplitStream` from `start`, the network being the
+    /// library's own `head_outputs` per channel; the interleaved samples.
+    fn split_decode(
+        vocos: &VocosDecoder,
+        net: &HqNet,
+        (bytes, tables): (&[u8], &Tables),
+        (start, max_frames): (usize, usize),
+        flags: &[bool],
+    ) -> Result<Vec<f32>> {
+        let all = DacStream::parse(bytes)?.decode_all(&HqModel::from_table(&std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../models/cx2_dac44.ecxm"),
+        )?)?)?;
+        let mut stream = HqSplitStream::open(net, bytes, None, tables, start, false)?;
+        let mut out = Vec::new();
+        let mut at = start;
+        let mut take = |chunk: Chunk| {
+            assert_eq!(chunk.offset, at, "chunks must be contiguous");
+            at += chunk.length;
+            for t in 0..chunk.length {
+                for c in 0..chunk.channels {
+                    out.push(chunk.planar[c * chunk.length + t]);
+                }
+            }
+        };
+        let mut first = true;
+        while let Some(window) = stream.next_window(if first {
+            stream.player.first_frames()
+        } else {
+            max_frames
+        })? {
+            let want: Vec<u8> = flags.iter().map(|&f| u8::from(f)).collect();
+            assert_eq!(window.post_filter, want);
+            let (mut head, mut gains) = (Vec::new(), Vec::new());
+            for (c, channel) in all.iter().enumerate() {
+                let n = usize::try_from(window.codebooks[c])?;
+                let codes = &channel[window.start * n..(window.start + window.frames) * n];
+                let (h, g) = vocos.head_outputs(codes, n)?;
+                head.extend(h);
+                gains.extend(g.unwrap_or_default());
+            }
+            let chunk = stream.push_output(&head, &gains)?;
+            // A start at the file's last sample waits for `finish`.
+            assert!(
+                !first || start + 1 == stream.audio_length() || chunk.is_some(),
+                "first window of {} frames gave no audio at start {start}, flags {flags:?}",
+                window.frames
+            );
+            first = false;
+            chunk.into_iter().for_each(&mut take);
+        }
+        while let Some(chunk) = stream.player.finish()? {
+            take(planar_chunk(chunk.offset, &chunk.audio));
+        }
+        assert_eq!(at, stream.audio_length());
+        Ok(out)
+    }
+
+    /// Files whose channels differ in post-filter (mid/side 9+4) or in
+    /// gains (left/right 3+5, which also runs the declicker and so its
+    /// pre-roll on seeks) through `HqSplitStream`: equal to `Player` bit for
+    /// bit, so a swap of the gains channels fails.
+    #[test]
+    fn hq_split_stream_with_post_filter_and_declicker_equals_the_player() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let weights = std::fs::read(root.join("tests/data/vocos_tiny_pf.safetensors"))?;
+        let tensors = Weights::from_bytes(&weights)?;
+        let vocos: &'static VocosDecoder =
+            Box::leak(Box::new(VocosDecoder::from_weights(&tensors)?));
+        assert!(vocos.has_post_filter());
+        let books = tensors.get("codebooks", &[16, 1024, 8])?;
+        let net = HqNet::create(&books, vocos.receptive_field(), true)?;
+        let table_bytes = std::fs::read(root.join("models/cx2_dac44.ecxm"))?;
+        let table = HqModel::from_table(&table_bytes)?;
+        let mut tables = Tables::new();
+        let _hash = tables.add_table(&table_bytes)?;
+        for (layout, counts, flags) in [
+            (ChannelLayout::MidSide, vec![9, 4], [false, true]),
+            (ChannelLayout::LeftRight, vec![3, 5], [true, true]),
+        ] {
+            let info = DacInfo {
+                codebook_hash: vocos.codebook_hash(),
+                table_hash: table.hash(),
+                layout,
+                codebooks: counts.clone(),
+                looped: false,
+                pre_skip: 300,
+                page_length: pico::DEFAULT_PAGE_FRAMES,
+                audio_length: 230 * dac::HOP,
+                end_trim: 0,
+                length_in_header: true,
+                output_gain: 0,
+                tags: Vec::new(),
+            };
+            let mut state = 11_u32;
+            let codes: Vec<Vec<u16>> = counts
+                .iter()
+                .map(|&n| {
+                    (0..info.frames() * n)
+                        .map(|_| {
+                            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            u16::try_from(state >> 22).unwrap_or(0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let bytes = pico::write_dac_parametric(&info, &table, &codes, &[])?;
+            let total = info.playable_samples();
+            for start in [0, 2426, 44_100, total - 1] {
+                let mut player =
+                    Player::open(Net::Hq(vocos), &bytes, None, &tables.inner, start, now_ms)?;
+                let mut want = Vec::new();
+                while let Some(chunk) = player.decode_units(1)? {
+                    want.extend_from_slice(chunk.audio.data());
+                }
+                for max_frames in [80, 41] {
+                    let got =
+                        split_decode(vocos, &net, (&bytes, &tables), (start, max_frames), &flags)?;
+                    assert_eq!(got.len(), want.len(), "{counts:?} start {start}");
+                    assert!(
+                        got.iter()
+                            .zip(&want)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "{counts:?} start {start} max_frames {max_frames}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

@@ -4,8 +4,8 @@ Small, seekable, gapless music and sound files for the web, in pure safe Rust. p
 codes 44.1 kHz audio as DAC 44 kHz codes (its own STFT encoder and Vocos decoder, 1 to 16 codebooks per
 channel); Meta's **EnCodec** (48 kHz stereo, 24 kHz mono) is the fast path (`--fast`): it encodes much faster than HQ. Both code their output with **cx2**
 (a small integer predictive model and a range coder, lossless on the codes) and store it in **`.pico`** files:
-Ogg pages that each decode on their own. Decoders run natively and in the browser (WebAssembly; WebGPU for
-EnCodec).
+Ogg pages that each decode on their own. Decoders run natively and in the browser (WebAssembly, and WebGPU
+for both codecs).
 
 It was built to store music loops and sound effects for a local web game, so it is tuned for music that plays
 in a browser, starts quickly and loops without a click.
@@ -21,7 +21,7 @@ in a browser, starts quickly and loops without a click.
 | cx2 entropy coder | `src/cx2/` | Range-codes the codes with a predictive model (part of the library) |
 | cx2 tables | `models/` | The fitted `.ecxm` tables the coder reads |
 | WebAssembly decoder | `wasm/` | Decodes HQ and EnCodec files in a Web Worker on the CPU. Works everywhere, threaded when the page allows it |
-| WebGPU decoder | `web/` | Decodes EnCodec files in the browser: cx2 in WebAssembly, the network on the GPU |
+| WebGPU decoder | `web/` | Decodes HQ and EnCodec files in the browser: the networks on the GPU, the rest in WebAssembly |
 | C library | `ffi/` | A static library with a C interface: the streaming player and the encoder |
 | foobar2000 component | `foobar/` | `foo_input_pico`, a foobar2000 input component that plays `.pico` files |
 | FFmpeg glue | `ffmpeg/` | A `libpicotone` demuxer and muxer for FFmpeg 8.1, and a build script |
@@ -69,7 +69,7 @@ target\release\picotone decode song.pico song.wav
 target\release\picotone info song.pico
 ```
 
-The WebAssembly decoder (`wasm/`) plays HQ and EnCodec files; the WebGPU one (`web/`) plays EnCodec files only.
+Both browser decoders (`wasm/`, WebAssembly, and `web/`, WebGPU) play HQ and EnCodec files and can seek.
 
 An HQ file can be split into a small base that plays on its own and an enhancement layer (`.picol`) with the
 rest of the same encode's codebooks; with both it decodes exactly as a one-file encode of all of them:
@@ -179,18 +179,26 @@ bit-exact with the command line.
   plain HTTP on a LAN, only the single-threaded build is available. It still decodes 48 kHz stereo faster than
   real time, but serve over HTTPS (a local certificate is fine) to get WebGPU and threads. See
   [`wasm/README.md`](wasm/README.md) and [`wasm/INTEGRATION-gaim.md`](wasm/INTEGRATION-gaim.md).
-- **WebGPU** (`web/`): EnCodec files only, fastest for them. It needs a secure context (HTTPS or `localhost`).
-  See [`web/README.md`](web/README.md).
+- **WebGPU** (`web/`): plays HQ and EnCodec files, seeks and takes `.picol` layers. The networks run on the
+  GPU in a worker, the rest in WebAssembly (HQ: cx2, spectrum, declicker, limiter, seeks; EnCodec: cx2, with
+  the limiter and trimmer as TypeScript ports). It needs a secure context
+  (HTTPS or `localhost`) and a hardware GPU. `PicotoneDecoder.create({ backend })` takes `'wasm'` (the default),
+  `'webgpu'` or `'auto'` (the GPU if it starts, else WebAssembly, and WebAssembly after a device loss). See
+  [`web/README.md`](web/README.md) and [`wasm/README.md`](wasm/README.md).
 
 | Decoder | Stereo decode speed |
 |---|---|
 | WebAssembly, single thread, HQ | about 4.2–4.7× real time |
 | WebAssembly, EnCodec 48 kHz, threaded (8 threads) | about 12× |
 | WebAssembly, EnCodec 48 kHz, single thread | about 5× (6× in browsers with relaxed SIMD) |
-| WebGPU, EnCodec 48 kHz (f32 weights) | 10–21× |
+| WebGPU, HQ stereo (through the worker, Radeon 780M iGPU) | 33–45× |
+| WebGPU, EnCodec 48 kHz stereo (through the worker, Radeon 780M iGPU) | 32–41× |
 
-Playback starts while the rest decodes: first audio arrives after about 0.1–0.3 s for EnCodec in WebAssembly, 0.1–0.6 s
-on WebGPU, and for HQ about 0.2–0.3 s at q6 and above or about 0.8 s at q1–q5.
+Playback starts while the rest decodes: first audio arrives after about 0.1–0.3 s for EnCodec in WebAssembly,
+and for HQ about 0.2–0.3 s at q6 and above or about 0.8 s at q1–q5. On WebGPU (Radeon 780M iGPU, headless Chrome on
+Windows, f32 weights, speed varying about 20% between runs) the first chunk is 63–78 ms for HQ and 83–89 ms for
+EnCodec; after a seek it is 82–100 ms for HQ at q9 (up to about 330 ms at q5) and 124–149 ms for EnCodec. WebGPU
+output is 114.3–117.7 dB (HQ) and 118.8–126.4 dB (EnCodec f32) against the native decoder.
 
 ## In foobar2000
 

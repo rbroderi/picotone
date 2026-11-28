@@ -1,7 +1,14 @@
 /**
  * Messages between {@link PicotoneDecoder} (any thread) and its dedicated
- * decoder worker (`worker.js`). Shared by both sides; no runtime code.
+ * decoder worker: `worker.js` (WebAssembly) or `gpu-worker.js` (WebGPU, built
+ * from `web/src/worker.ts`). Shared by all sides; no runtime code.
  */
+
+/** Where the networks run: WebAssembly on the CPU, or WebGPU. */
+export type Backend = "wasm" | "webgpu";
+
+/** The backend a client asks for: one of {@link Backend}, or `auto` (WebGPU when available, else WebAssembly). */
+export type BackendOption = Backend | "auto";
 
 /**
  * The code spaces a `.pico` file can use, as its header names them: the two
@@ -15,7 +22,14 @@ export type BuildPreference = "auto" | "threaded" | "single";
 
 /** The build the worker chose, and why. */
 export interface BuildInfo {
-  /** `threaded`: rayon over a Web Worker pool. `single`: one thread, SIMD only. */
+  /** Where the networks run. */
+  readonly backend: Backend;
+  /** For `webgpu`: the adapter's vendor and architecture (`amd rdna-3`, say); null for `wasm`. */
+  readonly gpu: string | null;
+  /**
+   * `threaded`: rayon over a Web Worker pool. `single`: one thread, SIMD only. The WebGPU worker runs the
+   * single-threaded module for everything but the networks, so it is `single`.
+   */
   readonly kind: "threaded" | "single";
   /**
    * Whether the build uses relaxed SIMD (fused multiply-add). Only the
@@ -60,7 +74,11 @@ export interface ModelInfo {
   readonly loadMemory: Readonly<Record<string, number>>;
 }
 
-/** Timing and memory of one decode. */
+/**
+ * Timing and memory of one decode. A decode whose samples all arrived before the GPU device was lost (under
+ * `auto`, its `done` never came) has stats made by the client: `cx2Ms`, `networkMs`, `firstChunkMemoryBytes`
+ * and `memoryBytes` are then `NaN` (not measured), and the times are the client's.
+ */
 export interface DecodeStats {
   /** Wall time of the whole decode in the worker, in milliseconds. */
   readonly decodeMs: number;
@@ -82,11 +100,15 @@ export interface DecodeStats {
   readonly layered: boolean;
   /** Why a layer that was given was not used (the base played alone), or null. */
   readonly layerError: string | null;
+  /** Where the decode ran. */
+  readonly backend: Backend;
 }
 
 export interface InitRequest {
   readonly type: "init";
   readonly id: number;
+  /** The backend the worker is expected to be (`worker.js` is `wasm`, `gpu-worker.js` is `webgpu`). */
+  readonly backend: Backend;
   /** URL of the directory holding `pkg-st/`, `pkg-st-fma/` and `pkg-mt/`. */
   readonly baseUrl: string;
   readonly prefer: BuildPreference;
@@ -94,7 +116,22 @@ export interface InitRequest {
   readonly relaxedSimd: boolean;
   /** Thread pool size for the threaded build; 0 means `navigator.hardwareConcurrency`. */
   readonly threads: number;
+  /** Test hook of the `webgpu` worker (the WebAssembly worker ignores it); see {@link Fault}. */
+  readonly fault?: Fault;
 }
+
+/**
+ * Faults the `webgpu` worker injects, for tests: `no-adapter` makes init find no adapter (so it answers
+ * `webgpu-unavailable`); `lose-device` destroys the device (`device.destroy()`) once the worker has posted
+ * `afterChunks` chunk messages over all its decodes, so the running and later decodes fail with `device-lost`.
+ */
+export type Fault =
+  | { readonly kind: "no-adapter" }
+  | { readonly kind: "lose-device"; readonly afterChunks: number }
+  /** Any decode that finishes loses the device after its last chunk, instead of posting `done`. */
+  | { readonly kind: "lose-before-done" }
+  /** Init never answers (the client's init timeout ends the worker). */
+  | { readonly kind: "no-init-reply" };
 
 export interface LoadRequest {
   readonly type: "load";
@@ -107,6 +144,11 @@ export interface LoadRequest {
   readonly modelsUrl: string;
   /** Cache Storage bucket for model files, or null to rely on the HTTP cache. */
   readonly cacheName: string | null;
+  /**
+   * Weight precision of the GPU EnCodec models (`<model>/weights-<dtype>.bin`; default `f32`). The
+   * WebAssembly worker and HQ take f32 only and ignore it.
+   */
+  readonly dtype?: "f32" | "f16";
 }
 
 export interface DecodeRequest {
@@ -126,6 +168,11 @@ export interface DecodeRequest {
 export interface CancelRequest {
   readonly type: "cancel";
   readonly id: number;
+  /**
+   * Test hook: the worker answers with a {@link CancelHandledResponse} once it has handled this cancel, so a
+   * test can check that nothing more is posted for the id after it. Clients leave it unset (no reply then).
+   */
+  readonly debugAck?: boolean;
 }
 
 export type Request = InitRequest | LoadRequest | DecodeRequest | CancelRequest;
@@ -165,6 +212,9 @@ export interface ChunkResponse {
   readonly segmentCount: number;
   /** Milliseconds since the decode started. */
   readonly elapsedMs: number;
+  /** `webgpu` worker: whether the decode uses its layer, and why not (as in the stats, known before `done`). */
+  readonly layered?: boolean;
+  readonly layerError?: string | null;
 }
 
 export interface DoneResponse {
@@ -173,10 +223,25 @@ export interface DoneResponse {
   readonly stats: DecodeStats;
 }
 
+/**
+ * Why a request failed, when it is one of these: `webgpu-unavailable` (init: no secure context, no
+ * `navigator.gpu`, no adapter, a software adapter or no device), `device-lost` (the GPU device was lost; this
+ * and every later decode fail), `cancelled` (the decode was cancelled), `disposed` (the client's decoder was
+ * disposed while the request was pending; set by the client, never by a worker).
+ */
+export type ErrorCode = "webgpu-unavailable" | "device-lost" | "cancelled" | "disposed";
+
 export interface ErrorResponse {
   readonly type: "error";
   readonly id: number;
   readonly message: string;
+  readonly code?: ErrorCode;
+}
+
+/** Test hook: posted when the worker has handled a cancel that carried `debugAck` (see {@link CancelRequest}). */
+export interface CancelHandledResponse {
+  readonly type: "cancelHandled";
+  readonly id: number;
 }
 
 export type Response =
@@ -185,4 +250,5 @@ export type Response =
   | LoadedResponse
   | ChunkResponse
   | DoneResponse
-  | ErrorResponse;
+  | ErrorResponse
+  | CancelHandledResponse;

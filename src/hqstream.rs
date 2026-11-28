@@ -114,7 +114,34 @@ enum Stereo {
     Parametric(Box<Upmixer>),
 }
 
+/// One step of an [`HqStream`]: the frames its network decodes and the
+/// frames of those whose samples the step returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// The frames to decode as if they were a whole file: `range` and its
+    /// context.
+    pub window: Range<usize>,
+    /// The frames whose samples [`HqStream::supply`] takes.
+    pub range: Range<usize>,
+}
+
+/// What one [`HqStream::supply`] gives.
+#[derive(Debug)]
+pub struct Part {
+    /// The samples that became final, trimmed, `[sample][channel]`, with the
+    /// playable sample they start at; `None` when the trim held them all.
+    pub audio: Option<(usize, Seq)>,
+    /// Whether that was the stream's last part.
+    pub finished: bool,
+}
+
 /// An HQ stream being decoded a part at a time.
+///
+/// Each step is a [`HqStream::plan`] (which range-decodes the pages it
+/// needs), the network on the plan's window (outside the stream, or
+/// [`HqStream::decode_next`]'s own), and a [`HqStream::supply`] of its
+/// samples. Plans may run ahead of the supplies; they are supplied in the
+/// order they were made.
 #[derive(Debug)]
 pub struct HqStream<'a> {
     stream: DacStream,
@@ -126,8 +153,10 @@ pub struct HqStream<'a> {
     unit: usize,
     /// First frame the network decodes.
     first_frame: usize,
-    /// Next frame the network decodes.
+    /// Next frame to plan.
     next_frame: usize,
+    /// Next frame to supply.
+    supplied: usize,
     /// Per coded channel, the codes decoded so far from frame `codes_first`.
     codes: Vec<Vec<u16>>,
     codes_first: usize,
@@ -234,6 +263,7 @@ impl<'a> HqStream<'a> {
             unit,
             first_frame,
             next_frame: first_frame,
+            supplied: first_frame,
             stream,
             table,
             decoder,
@@ -259,14 +289,44 @@ impl<'a> HqStream<'a> {
     /// Units decoded so far.
     #[must_use]
     pub const fn units_done(&self) -> usize {
-        (self.next_frame - self.first_frame).div_ceil(self.unit)
+        (self.supplied - self.first_frame).div_ceil(self.unit)
     }
 
-    /// The frames the next [`HqStream::decode_next`] of `max_units` decodes.
-    fn next_range(&self, max_units: usize) -> Range<usize> {
+    /// Frames per unit: the page length.
+    #[must_use]
+    pub const fn unit_frames(&self) -> usize {
+        self.unit
+    }
+
+    /// The first frame the network decodes.
+    #[must_use]
+    pub const fn first_frame(&self) -> usize {
+        self.first_frame
+    }
+
+    /// Frames the stream decodes from its first frame.
+    #[must_use]
+    pub const fn frame_count(&self) -> usize {
+        self.frames - self.first_frame
+    }
+
+    /// Frames supplied so far.
+    #[must_use]
+    pub const fn frames_done(&self) -> usize {
+        self.supplied - self.first_frame
+    }
+
+    /// Frames per unit times `max_units`.
+    const fn frames_of(&self, max_units: usize) -> usize {
+        let units = if max_units == 0 { 1 } else { max_units };
+        units.saturating_mul(self.unit)
+    }
+
+    /// The frames the next plan of `max_frames` covers.
+    fn next_range(&self, max_frames: usize) -> Range<usize> {
         let end = self
             .next_frame
-            .saturating_add(max_units.max(1).saturating_mul(self.unit))
+            .saturating_add(max_frames.max(1))
             .min(self.frames);
         self.next_frame..end
     }
@@ -278,7 +338,12 @@ impl<'a> HqStream<'a> {
     /// # Errors
     /// Fails when a page is damaged or missing.
     pub fn fetch(&mut self, max_units: usize) -> Result<()> {
-        let range = self.next_range(max_units);
+        let range = self.next_range(self.frames_of(max_units));
+        self.fetch_range(range)
+    }
+
+    /// Range-decodes the pages the window of frames `range` needs.
+    fn fetch_range(&mut self, range: Range<usize>) -> Result<()> {
         if range.is_empty() {
             return Ok(());
         }
@@ -303,6 +368,110 @@ impl<'a> HqStream<'a> {
         Ok(())
     }
 
+    /// Plans the next step, of at most `max_frames` frames: range-decodes the
+    /// pages its window needs and moves past it. `None` once every frame is
+    /// planned.
+    ///
+    /// # Errors
+    /// Fails when a page is damaged or missing.
+    pub fn plan(&mut self, max_frames: usize) -> Result<Option<Plan>> {
+        let range = self.next_range(max_frames);
+        if range.is_empty() {
+            return Ok(None);
+        }
+        self.fetch_range(range.clone())?;
+        let window = self.decoder.window(range.clone(), self.frames);
+        self.next_frame = range.end;
+        Ok(Some(Plan { window, range }))
+    }
+
+    /// The codes of coded channel `channel` over frames `window` (of a plan
+    /// not yet supplied), `[frame][codebooks of that channel]`.
+    ///
+    /// # Errors
+    /// Fails when there is no such channel or those codes are not held.
+    pub fn window_codes(&self, channel: usize, window: &Range<usize>) -> Result<&[u16]> {
+        let n = *self
+            .stream
+            .info
+            .codebooks
+            .get(channel)
+            .with_context(|| format!("the stream has no coded channel {channel}"))?;
+        let codes = &self.codes[channel];
+        let held = self.codes_first..self.codes_first + codes.len() / n.max(1);
+        ensure!(
+            held.start <= window.start && window.start <= window.end && window.end <= held.end,
+            "the codes of frames {window:?} are not held (frames {held:?} are)"
+        );
+        Ok(&codes[(window.start - self.codes_first) * n..(window.end - self.codes_first) * n])
+    }
+
+    /// Takes the network's samples of the oldest plan not yet supplied:
+    /// `signals` holds, per coded channel, the samples of frames
+    /// `plan.range` (`plan.range.len() * 512`). Rebuilds the output channels
+    /// and trims them.
+    ///
+    /// # Errors
+    /// Fails when the plan is not the next one, the lengths do not fit, the
+    /// stream has finished, or the stereo rebuild fails.
+    pub fn supply(&mut self, plan: Plan, signals: Vec<Vec<f32>>) -> Result<Part> {
+        let range = plan.range;
+        ensure!(
+            range.start == self.supplied && range.end <= self.next_frame && !range.is_empty(),
+            "frames {range:?} are not the next plan (frame {})",
+            self.supplied
+        );
+        ensure!(
+            signals.len() == self.codes.len()
+                && signals.iter().all(|s| s.len() == range.len() * HOP),
+            "the network's output does not fit frames {range:?} of {} channels",
+            self.codes.len()
+        );
+        self.supplied = range.end;
+        // Codes before the next window are not needed again (later plans'
+        // windows start there or after).
+        if range.end < self.frames {
+            let keep = self
+                .decoder
+                .window(range.end..range.end + 1, self.frames)
+                .start;
+            if keep > self.codes_first {
+                for (codes, &n) in self.codes.iter_mut().zip(&self.stream.info.codebooks) {
+                    drop(codes.drain(..(keep - self.codes_first) * n));
+                }
+                self.codes_first = keep;
+            }
+        }
+        let raw = self.rebuild(signals, range.end == self.frames)?;
+        let finished = self.supplied == self.frames && !self.upmix_pending();
+        let trimmer = self.trimmer.as_mut().context("stream already finished")?;
+        let mut audio = trimmer.push(&raw)?;
+        drop(raw);
+        if finished {
+            self.trimmer
+                .take()
+                .context("stream already finished")?
+                .finish()?;
+        }
+        if self.drop > 0 {
+            let cut = self.drop.min(audio.len());
+            self.drop -= cut;
+            audio = audio.slice_rows(cut, audio.len());
+        }
+        if audio.is_empty() {
+            return Ok(Part {
+                audio: None,
+                finished,
+            });
+        }
+        let offset = self.emitted;
+        self.emitted += audio.len();
+        Ok(Part {
+            audio: Some((offset, audio)),
+            finished,
+        })
+    }
+
     /// Decodes up to `max_units` more units (pages of frames) and returns the
     /// samples that became final, trimmed, `[sample][channel]`, with the
     /// playable sample they start at; `None` once everything was returned.
@@ -312,35 +481,22 @@ impl<'a> HqStream<'a> {
     /// # Errors
     /// Fails when a page is damaged or missing, or the decoder fails.
     pub fn decode_next(&mut self, max_units: usize) -> Result<Option<(usize, Seq)>> {
+        let max_frames = self.frames_of(max_units);
         loop {
             if self.trimmer.is_none() {
                 return Ok(None);
             }
-            let raw = self.decode_raw(max_units)?;
-            let finished = self.next_frame == self.frames && !self.upmix_pending();
-            let trimmer = self.trimmer.as_mut().context("stream already finished")?;
-            let mut audio = trimmer.push(&raw)?;
-            drop(raw);
-            if finished {
-                self.trimmer
-                    .take()
-                    .context("stream already finished")?
-                    .finish()?;
+            let Some(plan) = self.plan(max_frames)? else {
+                return Ok(None);
+            };
+            let signals = self.network(plan.range.clone())?;
+            let part = self.supply(plan, signals)?;
+            if part.audio.is_some() {
+                return Ok(part.audio);
             }
-            if self.drop > 0 {
-                let cut = self.drop.min(audio.len());
-                self.drop -= cut;
-                audio = audio.slice_rows(cut, audio.len());
+            if part.finished {
+                return Ok(None);
             }
-            if audio.is_empty() {
-                if finished {
-                    return Ok(None);
-                }
-                continue;
-            }
-            let offset = self.emitted;
-            self.emitted += audio.len();
-            return Ok(Some((offset, audio)));
         }
     }
 
@@ -364,35 +520,9 @@ impl<'a> HqStream<'a> {
         matches!(self.stereo, Stereo::Parametric(_))
     }
 
-    /// Decodes the next frames through the network and rebuilds the output
-    /// channels: untrimmed samples, `[sample][channel]`.
-    fn decode_raw(&mut self, max_units: usize) -> Result<Seq> {
-        let range = self.next_range(max_units);
-        let channels = self.info().layout.output_channels();
-        if range.is_empty() {
-            // Only the upmix's last frames are left.
-            return match &mut self.stereo {
-                Stereo::Parametric(upmixer) => interleave(upmixer.finish()?),
-                _ => Ok(Seq::zeros(0, channels)),
-            };
-        }
-        self.fetch(max_units)?;
-        let signals = self.network(range.clone())?;
-        self.next_frame = range.end;
-        // Codes before the next window are not needed again.
-        if range.end < self.frames {
-            let keep = self
-                .decoder
-                .window(range.end..range.end + 1, self.frames)
-                .start;
-            if keep > self.codes_first {
-                for (codes, &n) in self.codes.iter_mut().zip(&self.stream.info.codebooks) {
-                    drop(codes.drain(..(keep - self.codes_first) * n));
-                }
-                self.codes_first = keep;
-            }
-        }
-        let last = range.end == self.frames;
+    /// The output channels from the coded channels' samples, untrimmed,
+    /// `[sample][channel]`; `last` when they reach the stream's end.
+    fn rebuild(&mut self, signals: Vec<Vec<f32>>, last: bool) -> Result<Seq> {
         match &mut self.stereo {
             Stereo::Plain => interleave(signals),
             Stereo::MidSide => {

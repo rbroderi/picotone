@@ -10,7 +10,7 @@ use picotone::cx2::hq::HqModel;
 use picotone::dac::{CODEBOOKS, HOP};
 use picotone::hqstream::{HqDecoder, HqStream};
 use picotone::pico::{self, ChannelLayout, DacInfo, DacStream};
-use picotone::vocos::{POST_FILTER_MAX_Q, VocosDecoder};
+use picotone::vocos::{POST_FILTER_MAX_Q, Synthesis, VocosDecoder};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -237,6 +237,66 @@ fn the_post_filter_runs_at_tiers_1_to_5_only() -> Result<()> {
             assert!(same_bits(&a, &b), "q{n}");
         }
     }
+    Ok(())
+}
+
+/// The head's raw output and the post-filter's gains, rendered by
+/// `Synthesis::render_head`, equal `decode` bit for bit (the split a network
+/// run elsewhere uses).
+#[test]
+fn head_outputs_rendered_equal_the_decode_bit_for_bit() -> Result<()> {
+    let (all, frames) = read_codes(&root().join("tests/data/vocos_tiny.codes.npy"))?;
+    let synthesis = Synthesis::new(2048)?;
+    for (d, _) in fixtures()? {
+        for n in [1, 3, 5, 6, 9, 16] {
+            for range in [0..frames, 7..frames - 3, 0..1] {
+                let c = tier(&all[range.start * CODEBOOKS..range.end * CODEBOOKS], n);
+                let (head, gains) = d.head_outputs(&c, n)?;
+                let runs = d.has_post_filter() && n <= POST_FILTER_MAX_Q;
+                assert_eq!(gains.is_some(), runs, "q{n}");
+                assert_eq!(head.len(), range.len() * (2048 + 2));
+                let got = synthesis.render_head(&head, gains.as_deref())?;
+                assert!(same_bits(&got, &d.decode(&c, n)?), "q{n} {range:?}");
+            }
+        }
+    }
+    assert_eq!(tiny()?.post_filter_blocks(), 0);
+    assert!(tiny_pf()?.post_filter_blocks() > 0);
+    Ok(())
+}
+
+/// The dump of `picotone dev hq-head` (head, then gains), rendered, equals the
+/// decode of the same cut of codes bit for bit; a wrong slice or a swapped
+/// head and gains would not.
+#[test]
+fn the_hq_head_dump_renders_to_the_decode() -> Result<()> {
+    let (all, _) = read_codes(&root().join("tests/data/vocos_tiny.codes.npy"))?;
+    let d = tiny_pf()?;
+    let synthesis = Synthesis::new(2048)?;
+    let (width, bins) = (2 * d.bins(), d.bins());
+    for (n, start, frames) in [(3, 5, 20), (5, 0, 7), (9, 11, 30)] {
+        let out = std::env::temp_dir().join(format!("picotone_hq_head_{}_{n}.f32", std::process::id()));
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_picotone"))
+            .args(["dev", "hq-head", "--decoder"])
+            .arg(root().join("tests/data/vocos_tiny_pf.safetensors"))
+            .arg("--codes")
+            .arg(root().join("tests/data/vocos_tiny.codes.npy"))
+            .args(["--codebooks", &n.to_string(), "--start", &start.to_string()])
+            .args(["--frames", &frames.to_string()])
+            .arg(&out)
+            .status()?;
+        ensure!(status.success(), "dev hq-head failed");
+        let dump = read_f32(&out)?;
+        std::fs::remove_file(&out)?;
+        let gains = n <= POST_FILTER_MAX_Q;
+        assert_eq!(dump.len(), frames * (width + if gains { bins } else { 0 }), "q{n}");
+        let (head, g) = dump.split_at(frames * width);
+        let got = synthesis.render_head(head, gains.then_some(g))?;
+        let cut = tier(&all[start * CODEBOOKS..(start + frames) * CODEBOOKS], n);
+        assert!(same_bits(&got, &d.decode(&cut, n)?), "q{n}");
+    }
+    assert!(synthesis.render(&[0.0; 10], 1).is_err());
+    assert!(synthesis.render_head(&vec![0.0; 2050], Some(&[0.0; 5])).is_err());
     Ok(())
 }
 

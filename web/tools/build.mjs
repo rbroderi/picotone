@@ -1,7 +1,9 @@
-// Bundles the demo app, the parity test page and an ESM library build, and copies the
-// single-threaded picotone WebAssembly module (the cx2 range decoder) to public/models/cx2/.
+// Bundles the demo app, the parity test page, an ESM library build and the WebGPU decoder worker.
+// The WebAssembly cx2 decoder and the cx2 tables are served from ../wasm/www (see tools/serve.mjs).
+// The worker (dist/gpu-worker.js) is also copied to ../wasm/www/picotone/gpu-worker.js, next to the
+// WebAssembly worker, for PicotoneDecoder's `backend: 'webgpu'`.
 import { build } from 'esbuild';
-import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
+import { copyFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -10,18 +12,14 @@ const common = { bundle: true, format: 'esm', target: 'es2022', sourcemap: true,
 
 await build({
   ...common,
-  entryPoints: { app: 'src/app/main.ts', parity: 'src/test/parity.ts' },
+  entryPoints: { app: 'src/app/main.ts', parity: 'src/test/parity.ts', 'hq-kernels': 'src/test/hq-kernels.ts' },
   outdir: 'public/build',
   minify: true,
 });
 await build({ ...common, entryPoints: { 'picotone-webgpu': 'src/index.ts' }, outdir: 'dist', minify: false });
+await build({ ...common, entryPoints: { 'gpu-worker': 'src/worker.ts' }, outdir: 'dist', minify: true, sourcemap: false });
 
-const pkg = join(root, '..', 'wasm', 'www', 'picotone', 'pkg-st');
-const cx2 = join(root, 'public', 'models', 'cx2');
-const files = ['picotone.js', 'picotone_bg.wasm'];
-if (!files.every((f) => existsSync(join(pkg, f)))) {
-  throw new Error(`${pkg} is missing; build it with: powershell -File ../wasm/build.ps1 -Only st -SkipModels`);
-}
-mkdirSync(cx2, { recursive: true });
-for (const f of files) copyFileSync(join(pkg, f), join(cx2, f));
-console.log(`copied the cx2 decoder to ${cx2}`);
+const deploy = join(root, '..', 'wasm', 'www', 'picotone');
+mkdirSync(deploy, { recursive: true });
+copyFileSync(join(root, 'dist', 'gpu-worker.js'), join(deploy, 'gpu-worker.js'));
+console.log(`copied dist/gpu-worker.js to ${join(deploy, 'gpu-worker.js')}`);

@@ -1,5 +1,7 @@
 # Build output
 target/
+# The cross-process lock for test and GPU runs (web/tools/lock.mjs)
+.webgpu_test.lock*
 node_modules/
 web/dist/
 web/public/build/
@@ -16,7 +18,6 @@ ffmpeg/dist/
 
 # Large or downloaded data (re-created by the tools; see the READMEs)
 work/
-web/public/models/
 wasm/www/models/
 train/**/*.npz
 train/**/*.pt

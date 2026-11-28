@@ -14,7 +14,9 @@ files of `www/picotone/`, none of which are in git, and exports `www/models/`), 
 
 | from (picotone repo) | to (gaim) | how it is used |
 |---|---|---|
-| `wasm/www/picotone/worker.js`, `protocol.js`, `pico-header.js` | `src/gaim/web/static/picotone/` | dedicated decoder worker, loaded by URL |
+| `wasm/www/picotone/worker.js`, `protocol.js`, `pico-header.js`, `cache.js` | `src/gaim/web/static/picotone/` | dedicated decoder worker, loaded by URL (`cache.js` is its Cache Storage helper) |
+| `wasm/www/picotone/gpu-worker.js` | `src/gaim/web/static/picotone/` | only for `backend: "webgpu"` or `"auto"` (§4): the module worker that runs the networks on the GPU; one self-contained file, built by `node web/tools/build.mjs` |
+| `wasm/www/models/encodec_24khz/`, `encodec_48khz/` (whole folders, incl. `EnCodec-MIT.txt`) | `src/gaim/web/static/picotone/models/` | only for the GPU backend: EnCodec's GPU weights (f32 and f16), written by `npm run export-weights` in `web/`. HQ on the GPU reads the `dac44_vocos` file below, so it needs nothing more; the licence file must travel with the weights |
 | `wasm/www/picotone/pkg-st/` (whole folder) | `src/gaim/web/static/picotone/pkg-st/` | single-threaded build |
 | `wasm/www/picotone/pkg-st-fma/` (whole folder) | `src/gaim/web/static/picotone/pkg-st-fma/` | single-threaded build with relaxed SIMD, picked over `pkg-st` where the browser has it (about 15–20% faster) |
 | `wasm/www/picotone/pkg-mt/` (whole folder, incl. `snippets/`) | `src/gaim/web/static/picotone/pkg-mt/` | threaded build + rayon pool worker |
@@ -312,7 +314,37 @@ file's first 2 s only as far as the decode has gone, so first audio at q1–q5 c
 0.8 s (0.2–0.3 s at q6 and above). HQ decodes at about 4.2–4.7× realtime for single-threaded
 stereo, the low end at q1–q5 (§5), so it suits plain-HTTP table pages too.
 `readPicoHeader` also gives HQ files' `layout`, per-channel `codebooks` and `codebookHash`.
-The WebGPU decoder in `web/` refuses HQ files.
+
+### Backend: WebAssembly, WebGPU or auto
+
+`PicotoneDecoder.create({ baseUrl, backend })` takes `'wasm'` (the default), `'webgpu'` or `'auto'`. Everything in
+this section (`play`, `decode`, `decodeToAudioBuffer`, `startSample`, `layer`, loops) works the same on each,
+for HQ and EnCodec files.
+
+- **`'wasm'`:** the WebAssembly worker. It is the default, works on plain HTTP and is the closest to the native
+  decoder.
+- **`'webgpu'`:** the networks run on the GPU in `gpu-worker.js`. For HQ the rest (cx2, spectrum, declicker,
+  limiter, seeks, `.picol`) runs in WebAssembly; for EnCodec, cx2 does, and the limiter and trimmer are
+  TypeScript ports. It needs HTTPS or `localhost` and a hardware GPU adapter. Without them
+  `create` rejects with a `PicotoneError` of code `webgpu-unavailable`; a lost device fails the running and later
+  decodes with code `device-lost`.
+- **`'auto'`:** the GPU worker if it gets a hardware adapter and a device, else the WebAssembly one;
+  `decoder.build.backend` and `decoder.build.reason` say which and why. If the GPU device is lost during a decode,
+  the decoder ends the GPU worker, starts the WebAssembly one, reloads the loaded models and continues each
+  running decode from its first undelivered sample, with no gap or repeat (112-125 dB around the switch in the
+  tests). It then stays on WebAssembly, and `onBackendChange(build)` is called once.
+
+Both backends share the HQ weight file, the tables and the Cache Storage bucket. The GPU worker always loads
+`pkg-st/`, so a switch may also fetch the WebAssembly build the WebAssembly worker picks (`pkg-mt` or
+`pkg-st-fma`), and the WebAssembly EnCodec weights if those models are used. An aborted decode (`signal`, or `dispose()`) rejects at once with code
+`cancelled` (or `disposed`), on every backend.
+
+Measured on an AMD Radeon 780M iGPU in headless Chrome on Windows, through the worker, with f32 weights (the
+default; speed varies by about 20% between runs): HQ stereo 30 s at q5 and q9 runs 33-45× real time, first chunk
+63-78 ms, after a seek 82-100 ms at q9 and up to about 330 ms at q5; EnCodec 48 kHz stereo (75 s) runs 32-41×
+with first chunk 83-89 ms and, after a seek to 37%, 124-149 ms. Against the native decoder HQ is 114.3-117.7 dB
+and EnCodec 118.8-126.4 dB (EnCodec f16: 58.6-68.7 dB). HQ on the GPU holds 114 MB of GPU memory plus
+18 MB per staging buffer.
 
 ### HQ enhancement layers (`.picol`): play small, upgrade later
 
