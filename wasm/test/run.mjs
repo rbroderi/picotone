@@ -355,6 +355,12 @@ const OVERLAP_PAIRS = [
   ["mono_music_75s", "mono_6s"],
 ];
 const MAX_A_CHUNKS_BEFORE_B = 3;
+// Starts of the helpers-on/off identity check (under 1: a fraction of the file; clamped to its last sample).
+const HELPER_STARTS = [0, 2426, 0.37, 0.81, 97466];
+// Runs of each side of the startup check (helpers on and off, alternating).
+const HELPER_STARTUP_RUNS = 4;
+// Files of the damaged-page check (a page at 90% of the file damaged).
+const HELPER_DAMAGED = ["hq_stereo_q9_30s", "hq_mono_q9_30s", "hq_ms_q9_streamed", "hq_ps_q3_4s"];
 
 // 'auto': the device is destroyed after this many chunk messages, on these files (one decoder each).
 const LOSS_AFTER_CHUNKS = 3;
@@ -378,7 +384,7 @@ const NO_ADAPTER_FILES = ["mono_6s", "stereo_8s_music12", "hq_lr_q5_4s"];
 const LOSS_PAIR = ["hq_stereo_q9_30s", "stereo_8s_music12"];
 
 const results = [];
-const gpuReport = { gates: [], cancel: null, overlap: [], longTasks: null, underruns: [] };
+const gpuReport = { gates: [], cancel: null, overlap: [], longTasks: null, underruns: [], helpers: null };
 const autoReport = { noFault: null, noAdapter: null, failover: [], pair: null, webgpu: null, cancelSwitch: null };
 let failed = false;
 try {
@@ -622,6 +628,137 @@ async function gpuChecks(page, variant) {
         `(decode ${lt.decodeMs.toFixed(0)} ms)  ${ok ? "ok" : "FAIL"}`,
     );
     gpuReport.longTasks = lt;
+  }
+
+  // Last, so the garbage of its decodes does not land in the long-task check.
+  const helperCases = [...CASES, ...AUTO_CASES].filter((c) => c.model === HQ).map((c) => ({ name: c.name, layer: c.layer === true }));
+  if (helperCases.length > 0) {
+    // Helpers on (the defaults) and off decode the same samples, whole and from seeks.
+    const r = await guard.withCaseTimeout(
+      page.evaluate((cs, st) => window.picotoneHqHelpers(cs, st), helperCases, HELPER_STARTS),
+      `${variant.label}: helpers on and off`,
+    );
+    await page.evaluate(() => window.picotoneHqHelpersDispose());
+    const want = Math.min(2, Math.max(0, r.hardwareConcurrency - 2));
+    const counts = (b) => `${b.hqWorkers.cx2} cx2 + ${b.hqWorkers.render} render`;
+    const countsOk =
+      r.on.hqWorkers.cx2 === want && r.on.hqWorkers.render === want && r.off.hqWorkers.cx2 === 0 && r.off.hqWorkers.render === 0;
+    const differing = r.rows.filter((x) => !x.same);
+    const layeredOk = r.rows.every((x) => x.layered[0] === x.layered[1]);
+    const ok = countsOk && differing.length === 0 && layeredOk;
+    if (!ok) failed = true;
+    const peak = (k) => Math.max(0, ...r.rows.map((x) => x.helperMemoryBytes[k] ?? 0)) / 1048576;
+    const memory = r.on.hqWorkers.cx2 + r.on.hqWorkers.render === 0 ? "-" : r.rows[0].helperMemoryBytes.map((_, k) => peak(k).toFixed(1)).join(" / ");
+    console.log(
+      `   HQ helpers on (${counts(r.on)}, default for ${r.hardwareConcurrency} cores) vs off (${counts(r.off)}): ` +
+        `${r.rows.length - differing.length}/${r.rows.length} decodes byte-identical over ${helperCases.length} files` +
+        `${differing.length ? ` (differ: ${differing.map((x) => `${x.name}@${x.startSample}`).join(", ")})` : ""}; ` +
+        `peak helper memory ${memory} MiB  ${ok ? "ok" : "FAIL"}`,
+    );
+    gpuReport.helpers = r;
+    await helperFaultChecks(page, variant, helperCases);
+  }
+}
+
+/**
+ * The HQ helpers' startup (init does not wait for them), a damaged page ahead (the same audio and error with
+ * and without helpers) and the test faults (a kind that never starts, a worker that crashes mid-decode).
+ */
+async function helperFaultChecks(page, variant, helperCases) {
+  const ev = (label, fn, ...args) => guard.withCaseTimeout(page.evaluate(fn, ...args), `${variant.label}: ${label}`);
+  const check = (ok, text) => {
+    if (!ok) failed = true;
+    console.log(`   ${text}  ${ok ? "ok" : "FAIL"}`);
+  };
+  const med = (a) => {
+    const v = a.filter((x) => x !== null).sort((x, y) => x - y);
+    if (v.length === 0) return NaN;
+    return v.length % 2 ? v[(v.length - 1) / 2] : (v[v.length / 2 - 1] + v[v.length / 2]) / 2;
+  };
+  const names = new Set(helperCases.map((c) => c.name));
+  const ms = (x) => (Number.isFinite(x) ? x.toFixed(0) : "-");
+
+  if (names.has("hq_stereo_q9_30s")) {
+    const st = await ev("helper startup", (n, r) => window.picotoneHqStartup(n, r), "hq_stereo_q9_30s", HELPER_STARTUP_RUNS);
+    const on = st.rows.filter((x) => x.helpers);
+    const off = st.rows.filter((x) => !x.helpers);
+    const readyOn = med(on.map((x) => x.readyMs));
+    const readyOff = med(off.map((x) => x.readyMs));
+    // Same within noise: the medians within 10 ms (or 25%) of each other.
+    const close = Math.abs(readyOn - readyOff) <= Math.max(10, 0.25 * readyOff);
+    check(
+      close,
+      `create() to ready, ${on.length} runs each (alternating): helpers ${ms(readyOn)} ms [${on.map((x) => ms(x.readyMs)).join(" ")}], ` +
+        `none ${ms(readyOff)} ms [${off.map((x) => ms(x.readyMs)).join(" ")}]`,
+    );
+    console.log(
+      `   first decode right after create() + loadModel: first chunk helpers ${ms(med(on.map((x) => x.firstChunkMs)))} ms ` +
+        `(helpers in use then: ${on.map((x) => `${x.atDecode.cx2}+${x.atDecode.render}`).join(" ")}), none ${ms(med(off.map((x) => x.firstChunkMs)))} ms; ` +
+        `helpers in use after (from create): render ${ms(med(on.map((x) => x.renderUpMs)))} ms, cx2 ${ms(med(on.map((x) => x.cx2UpMs)))} ms ` +
+        `(loadModel done at ${ms(med(on.map((x) => x.loadedMs)))} ms)`,
+    );
+    gpuReport.helperStartup = st;
+  }
+
+  const damaged = HELPER_DAMAGED.filter((n) => names.has(n));
+  if (damaged.length > 0) {
+    const r = await ev("damaged page", (ns, at) => window.picotoneHqDamaged(ns, at), damaged, 0.9);
+    for (const x of r.rows) {
+      const ok = x.same && x.prefix && x.samplesOn === x.samplesOff && x.errorOn !== null && x.errorOn === x.errorOff && x.samplesOn < x.audioLength;
+      check(
+        ok,
+        `damaged page ${x.page}/${x.pages} of ${x.name}: helpers ${x.samplesOn}, none ${x.samplesOff} of ${x.audioLength} samples ` +
+          `before the error (${x.same ? "same" : "DIFFERENT"}, ${x.prefix ? "equal to the undamaged decode" : "NOT the undamaged decode"}); ` +
+          `errors ${x.errorOn === x.errorOff ? `the same: "${x.errorOn}"` : `"${x.errorOn}" vs "${x.errorOff}"`}`,
+      );
+    }
+    gpuReport.helperDamaged = r;
+  }
+
+  if (names.has("hq_stereo_q9_30s") && names.has("hq_mono_q9_30s")) {
+    const r = await ev("helper faults", (a, b) => window.picotoneHqFaults(a, b), "hq_stereo_q9_30s", "hq_mono_q9_30s");
+    check(
+      r.counts.same && r.counts.build.hqWorkers.render === 1 && r.counts.build.reason.includes("hqWorkers.cx2: 1.5 is not a worker count"),
+      `hqWorkers { cx2: 1.5, render: 1 }: ${r.counts.build.hqWorkers.cx2} cx2 + ${r.counts.build.hqWorkers.render} render in use ` +
+        `("${r.counts.build.reason.slice(r.counts.build.reason.indexOf("hqWorkers.cx2"))}"), decode ${r.counts.same ? "equal" : "DIFFERENT"}`,
+    );
+    for (const x of r.noStart) {
+      check(
+        x.earlySame && x.lateSame && x.build.hqWorkers[x.helper] === 0 && x.readyMs < 2000,
+        `fault helper-no-start (${x.helper}): ready after ${ms(x.readyMs)} ms, ${x.helper} off after ${ms(x.offAfterMs)} ms ` +
+          `(${x.build.hqWorkers.cx2} cx2 + ${x.build.hqWorkers.render} render in use); decodes before and after ` +
+          `${x.earlySame && x.lateSame ? "equal" : "DIFFER FROM"} those without helpers`,
+      );
+    }
+    for (const x of r.crash) {
+      const failedOnes = x.results.filter((y) => !y.ok);
+      const fine = x.results.filter((y) => y.ok);
+      const ok =
+        failedOnes.length === 1 &&
+        failedOnes[0].error.includes(`a ${x.helper} worker failed`) &&
+        fine.every((y) => y.same) &&
+        x.build.hqWorkers[x.helper] === x.counts[x.helper] - 1 &&
+        x.afterSame;
+      check(
+        ok,
+        `fault helper-crash (${x.helper}, ${x.counts.cx2} cx2 + ${x.counts.render} render): ` +
+          `${x.results.map((y) => `${y.name} ${y.ok ? (y.same ? "same" : "DIFFERENT") : `failed ("${y.error}")`}`).join(", ")}; ` +
+          `then ${x.build.hqWorkers.cx2} cx2 + ${x.build.hqWorkers.render} render in use, a later decode ${x.afterSame ? "equal" : "DIFFERENT"}`,
+      );
+    }
+    const tc = r.tablesCrash;
+    check(
+      tc.same && tc.build.hqWorkers.cx2 === 1 && tc.build.hqWorkers.render === 1,
+      `fault helper-crash (cx2 on its table load, 2 cx2 + 1 render): ${tc.build.hqWorkers.cx2} cx2 + ` +
+        `${tc.build.hqWorkers.render} render in use, decode ${tc.same ? "equal" : "DIFFERENT"}`,
+    );
+    const tf = r.tablesFail;
+    check(
+      tf.earlySame && tf.lateSame && tf.failed.hqWorkers.cx2 === 0 && tf.build.hqWorkers.cx2 === r.want,
+      `fault helper-tables-fail: ${tf.failed.hqWorkers.cx2} cx2 in use after the failed load, ` +
+        `${tf.build.hqWorkers.cx2} after the next loadModel("dac44"); decodes ${tf.earlySame && tf.lateSame ? "equal" : "DIFFERENT"}`,
+    );
+    gpuReport.helperFaults = r;
   }
 }
 

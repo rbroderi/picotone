@@ -27,6 +27,7 @@ export {
 } from './decoder.js';
 export { type GpuDecoder, loadDecoder } from './load.js';
 export { type HqDecodeOptions, type HqDecodedAudio, type HqStats, HqWebGpu } from './hq/engine.js';
+export { HqHelpers, type HqWorkerCounts, defaultHqWorkers } from './hq/helpers.js';
 export { MAX_SLOTS, type Op, Recorder, gridGroups } from './recorder.js';
 export {
   type CodedSegment,

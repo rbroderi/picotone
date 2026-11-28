@@ -458,8 +458,9 @@ land under 40 dB and half-precision weights at 58.6–68.7 dB. One window of one
 783.3 s) is a cancellation spot where native, WebAssembly and GPU all differ: the GPU decode reaches 81.2 dB
 there and the shipping WebAssembly decoder 73.0 dB. The worker loads f32 weights unless asked for f16
 (EnCodec f16: 58.6–68.7 dB). Speed varies by about 20% between runs. Through the worker, HQ stereo (30 s, q5 and
-q9) runs 33–45× real time with a first chunk after 63–78 ms, and 82–100 ms after a seek at q9 (up to about
-330 ms at q5); EnCodec 48 kHz stereo runs 32–41×, first chunk 83–89 ms, 124–149 ms after a seek to 37%. The range decode runs in WebAssembly a page at a time,
+q9) runs 41–63× real time with a first chunk after 44–73 ms, and 72–99 ms after a seek at q9 (up to about
+230 ms at q5), with two cx2 page workers and two synthesis workers beside the GPU worker (33–48× without them;
+the output is the same; they start in the background, so creating the decoder does not wait for them); EnCodec 48 kHz stereo runs 32–41×, first chunk 83–89 ms, 124–149 ms after a seek to 37%. The range decode runs in WebAssembly a page at a time,
 feeding the GPU.
 
 ### 9.3 Secure contexts

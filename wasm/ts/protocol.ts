@@ -42,8 +42,29 @@ export interface BuildInfo {
   readonly crossOriginIsolated: boolean;
   /** `self.isSecureContext` as seen by the worker. */
   readonly isSecureContext: boolean;
+  /**
+   * `webgpu`: the HQ helper workers in use (see {@link HqWorkers}). They start in the background after
+   * `ready`, so this begins at 0 and 0 and the worker sends a {@link BuildResponse} as they come up (the cx2
+   * workers once the dac44 tables are loaded) or drop out; `reason` says what is starting and why fewer than
+   * asked run. Always 0 and 0 for `wasm`.
+   */
+  readonly hqWorkers: { readonly cx2: number; readonly render: number };
   /** Human-readable reason for the choice (why threads are unavailable, if so). */
   readonly reason: string;
+}
+
+/**
+ * Helper workers of the `webgpu` backend's HQ (dac44) decodes, each running the single-threaded WebAssembly
+ * module: `cx2` workers range-decode the file's pages ahead of the GPU worker, `render` workers run the
+ * synthesis (inverse FFT and overlap-add) of each window's coded channels. The output is the same with any
+ * counts. 0 runs that stage in the GPU worker's own thread. The default of each is
+ * `min(2, max(0, navigator.hardwareConcurrency - 2))`; a count that is not a whole number of 0 or more turns
+ * only that kind off (`build.reason` says so). Init does not wait for them: a decode that starts before a kind
+ * is ready runs that stage in the GPU worker.
+ */
+export interface HqWorkers {
+  readonly cx2?: number;
+  readonly render?: number;
 }
 
 /** A loaded decoder model. */
@@ -96,6 +117,11 @@ export interface DecodeStats {
   readonly firstChunkMemoryBytes: number;
   /** WebAssembly memory size after the decode (its peak: it never shrinks). */
   readonly memoryBytes: number;
+  /**
+   * `webgpu`: the WebAssembly memory size of each HQ helper worker after the decode (the cx2 workers', then
+   * the render workers'); empty without helpers, for EnCodec files, on `wasm` and in stats made by the client.
+   */
+  readonly helperMemoryBytes: readonly number[];
   /** Whether the decode used the enhancement layer it was given. */
   readonly layered: boolean;
   /** Why a layer that was given was not used (the base played alone), or null. */
@@ -116,6 +142,8 @@ export interface InitRequest {
   readonly relaxedSimd: boolean;
   /** Thread pool size for the threaded build; 0 means `navigator.hardwareConcurrency`. */
   readonly threads: number;
+  /** The `webgpu` worker's HQ helper workers (the WebAssembly worker ignores it); unset counts default. */
+  readonly hqWorkers?: HqWorkers;
   /** Test hook of the `webgpu` worker (the WebAssembly worker ignores it); see {@link Fault}. */
   readonly fault?: Fault;
 }
@@ -131,7 +159,17 @@ export type Fault =
   /** Any decode that finishes loses the device after its last chunk, instead of posting `done`. */
   | { readonly kind: "lose-before-done" }
   /** Init never answers (the client's init timeout ends the worker). */
-  | { readonly kind: "no-init-reply" };
+  | { readonly kind: "no-init-reply" }
+  /** The HQ helpers of one kind never answer their init: they time out and that stage stays in the GPU worker. */
+  | { readonly kind: "helper-no-start"; readonly helper: "cx2" | "render" }
+  /**
+   * The first HQ helper of one kind crashes (an uncaught error) when given its `after + 1`-th page or render:
+   * the decode it was working for fails, the others go on. `after: -1` (cx2): it crashes on its table load
+   * instead, and the others go on without it.
+   */
+  | { readonly kind: "helper-crash"; readonly helper: "cx2" | "render"; readonly after: number }
+  /** Each HQ cx2 helper fails its first `times` table loads (the next `loadModel("dac44")` tries again). */
+  | { readonly kind: "helper-tables-fail"; readonly times: number };
 
 export interface LoadRequest {
   readonly type: "load";
@@ -238,6 +276,13 @@ export interface ErrorResponse {
   readonly code?: ErrorCode;
 }
 
+/** `webgpu` worker, id 0: the build changed (HQ helper workers came up or dropped out). */
+export interface BuildResponse {
+  readonly type: "build";
+  readonly id: 0;
+  readonly build: BuildInfo;
+}
+
 /** Test hook: posted when the worker has handled a cancel that carried `debugAck` (see {@link CancelRequest}). */
 export interface CancelHandledResponse {
   readonly type: "cancelHandled";
@@ -251,4 +296,5 @@ export type Response =
   | ChunkResponse
   | DoneResponse
   | ErrorResponse
+  | BuildResponse
   | CancelHandledResponse;

@@ -1,7 +1,7 @@
-// Bundles the demo app, the parity test page, an ESM library build and the WebGPU decoder worker.
-// The WebAssembly cx2 decoder and the cx2 tables are served from ../wasm/www (see tools/serve.mjs).
-// The worker (dist/gpu-worker.js) is also copied to ../wasm/www/picotone/gpu-worker.js, next to the
-// WebAssembly worker, for PicotoneDecoder's `backend: 'webgpu'`.
+// Bundles the demo app, the parity test page, an ESM library build, the WebGPU decoder worker and its HQ
+// helper workers. The WebAssembly cx2 decoder and the cx2 tables are served from ../wasm/www (see
+// tools/serve.mjs). The workers (dist/gpu-worker.js, cx2-worker.js, render-worker.js) are also copied to
+// ../wasm/www/picotone/, next to the WebAssembly worker, for PicotoneDecoder's `backend: 'webgpu'`.
 import { build } from 'esbuild';
 import { copyFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -18,8 +18,15 @@ await build({
 });
 await build({ ...common, entryPoints: { 'picotone-webgpu': 'src/index.ts' }, outdir: 'dist', minify: false });
 await build({ ...common, entryPoints: { 'gpu-worker': 'src/worker.ts' }, outdir: 'dist', minify: true, sourcemap: false });
+await build({
+  ...common,
+  entryPoints: { 'cx2-worker': 'src/cx2-worker.ts', 'render-worker': 'src/render-worker.ts' },
+  outdir: 'dist',
+  minify: true,
+  sourcemap: false,
+});
 
 const deploy = join(root, '..', 'wasm', 'www', 'picotone');
 mkdirSync(deploy, { recursive: true });
-copyFileSync(join(root, 'dist', 'gpu-worker.js'), join(deploy, 'gpu-worker.js'));
-console.log(`copied dist/gpu-worker.js to ${join(deploy, 'gpu-worker.js')}`);
+for (const file of ['gpu-worker.js', 'cx2-worker.js', 'render-worker.js']) copyFileSync(join(root, 'dist', file), join(deploy, file));
+console.log(`copied dist/gpu-worker.js, cx2-worker.js and render-worker.js to ${deploy}`);

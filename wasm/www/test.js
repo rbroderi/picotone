@@ -700,4 +700,350 @@ window.picotoneCancelSwitch = async (name, afterChunks = 3) => {
     afterParity: compare(ref.channels, after.channels),
   };
 };
+/**
+ * The HQ helper workers on (the defaults) and off (`hqWorkers: { cx2: 0, render: 0 }`), each in its own
+ * `webgpu` decoder: every case decoded whole and from each start must give the same samples, bit for bit.
+ * A start under 1 is a fraction of the file. Both decoders stay until {@link picotoneHqHelpersDispose}, so the
+ * runner can count their workers.
+ */
+let helperPair = [];
+
+/** A `webgpu` decoder with `hqWorkers` (null: the defaults) and an optional test fault. */
+const makeGpu = (hqWorkers, fault) =>
+  PicotoneDecoder.create({
+    baseUrl: "./picotone/",
+    modelsUrl: "./models/",
+    backend: "webgpu",
+    cacheName: null,
+    ...(hqWorkers ? { hqWorkers } : {}),
+    ...(fault ? { fault } : {}),
+  });
+
+/** Whether two planar outputs are the same, bit for bit (the first `n` samples of each channel, if given). */
+const sameBits = (a, b, n) =>
+  a.length === b.length &&
+  a.every((x, c) => {
+    const y = b[c];
+    const len = n ?? x.length;
+    if (n === undefined ? x.length !== y.length : x.length < n || y.length < n) return false;
+    const p = new Uint32Array(x.buffer, x.byteOffset, len);
+    const q = new Uint32Array(y.buffer, y.byteOffset, len);
+    for (let i = 0; i < len; i++) if (p[i] !== q[i]) return false;
+    return true;
+  });
+
+/** The default helper count of each kind here. */
+const defaultHelpers = () => Math.min(2, Math.max(0, navigator.hardwareConcurrency - 2));
+
+/** Resolves once `test(decoder.build)` holds (polled every 5 ms), with the ms waited; rejects after `ms`. */
+async function untilBuild(decoder, test, ms = 15000) {
+  const t0 = performance.now();
+  while (!test(decoder.build)) {
+    if (performance.now() - t0 > ms) throw new Error(`build not reached within ${ms} ms: ${decoder.build.reason}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  return performance.now() - t0;
+}
+const helpersUp = (want) => (b) => b.hqWorkers.cx2 === want.cx2 && b.hqWorkers.render === want.render;
+
+/** Decodes and keeps every chunk, also when the decode fails: `{ channels, error }`. */
+async function decodeKeeping(decoder, bytes, opts = {}) {
+  const chunks = [];
+  let error = null;
+  try {
+    await decoder.decode(bytes, { ...opts, onChunk: (c) => chunks.push(c.channels.map((x) => x.slice())) });
+  } catch (e) {
+    error = e instanceof Error ? e.message : String(e);
+  }
+  const C = chunks[0]?.length ?? 0;
+  const channels = Array.from({ length: C }, (_, c) => {
+    const out = new Float32Array(chunks.reduce((n, ch) => n + ch[c].length, 0));
+    let at = 0;
+    for (const ch of chunks) {
+      out.set(ch[c], at);
+      at += ch[c].length;
+    }
+    return out;
+  });
+  return { channels, error };
+}
+
+window.picotoneHqHelpers = async (cases, starts) => {
+  const on = await makeGpu(null);
+  const off = await makeGpu({ cx2: 0, render: 0 });
+  helperPair = [on, off];
+  const same = (a, b) => sameBits(a, b);
+  try {
+    await on.loadModel("dac44");
+    await off.loadModel("dac44");
+    // The helpers start in the background; this check wants them up.
+    const want = defaultHelpers();
+    await untilBuild(on, helpersUp({ cx2: want, render: want }));
+    const rows = [];
+    for (const { name, layer } of cases) {
+      const bytes = new Uint8Array(await (await fetch(`/test-data/${name}.pico`)).arrayBuffer());
+      const layerBytes = layer ? new Uint8Array(await (await fetch(`/test-data/${name}.picol`)).arrayBuffer()) : undefined;
+      const n = readPicoHeader(bytes).audioLength;
+      for (const s of starts) {
+        const startSample = Math.min(n - 1, s < 1 ? Math.floor(s * n) : s);
+        const opts = { startSample, ...(layerBytes ? { layer: layerBytes } : {}) };
+        const a = await on.decode(bytes, opts);
+        const b = await off.decode(bytes, opts);
+        rows.push({
+          name,
+          startSample,
+          same: same(a.channels, b.channels),
+          samples: a.channels[0]?.length ?? 0,
+          layered: [a.stats.layered, b.stats.layered],
+          helperMemoryBytes: a.stats.helperMemoryBytes,
+        });
+      }
+    }
+    return { on: on.build, off: off.build, hardwareConcurrency: navigator.hardwareConcurrency, rows };
+  } catch (e) {
+    window.picotoneHqHelpersDispose();
+    throw e;
+  }
+};
+window.picotoneHqHelpersDispose = () => {
+  for (const d of helperPair) d.dispose();
+  helperPair = [];
+};
+
+/**
+ * Startup with and without the HQ helpers, alternating, `runs` times each: ms from `create()` to `ready`, the
+ * first chunk of a decode of `name` started right after `loadModel` (with the helpers in use at that moment),
+ * and the ms from `create()` until each kind is in use (render: started; cx2: started and holding the tables).
+ */
+window.picotoneHqStartup = async (name, runs, variants = [null, { cx2: 0, render: 0 }]) => {
+  const bytes = new Uint8Array(await (await fetch(`/test-data/${name}.pico`)).arrayBuffer());
+  const rows = [];
+  const V = variants.length;
+  for (let r = 0; r < V * (runs + 1); r++) {
+    // Warm-up first (one of each), then in turn.
+    const variant = r % V;
+    const counts = variants[variant];
+    const want = { cx2: counts?.cx2 ?? defaultHelpers(), render: counts?.render ?? defaultHelpers() };
+    const helpers = want.cx2 + want.render > 0;
+    const t0 = performance.now();
+    const d = await makeGpu(counts);
+    const readyMs = performance.now() - t0;
+    const seen = { render: null, cx2: null };
+    let watching = helpers;
+    const watch = (async () => {
+      while (watching && (seen.render === null || seen.cx2 === null)) {
+        if (seen.render === null && want.render > 0 && d.build.hqWorkers.render === want.render) seen.render = performance.now() - t0;
+        if (seen.cx2 === null && want.cx2 > 0 && d.build.hqWorkers.cx2 === want.cx2) seen.cx2 = performance.now() - t0;
+        if ((want.render === 0 || seen.render !== null) && (want.cx2 === 0 || seen.cx2 !== null)) break;
+        if (performance.now() - t0 > 15000) break;
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+    })();
+    await d.loadModel("dac44");
+    const loadedMs = performance.now() - t0;
+    const atDecode = { ...d.build.hqWorkers };
+    const t1 = performance.now();
+    let first = -1;
+    const res = await d.decode(bytes, { onChunk: () => { if (first < 0) first = performance.now() - t1; } });
+    await watch;
+    watching = false;
+    if (r >= V) {
+      rows.push({
+        variant,
+        helpers,
+        readyMs,
+        loadedMs,
+        atDecode,
+        firstChunkMs: res.stats.firstChunkMs,
+        firstChunkWallMs: first,
+        speed: res.stats.speed,
+        renderUpMs: seen.render,
+        cx2UpMs: seen.cx2,
+      });
+    }
+    d.dispose();
+  }
+  return { want: defaultHelpers(), rows };
+};
+
+/**
+ * A copy of `/test-data/<name>.pico` with one payload byte of the Ogg page at fraction `at` of its pages
+ * flipped: the page fails its CRC, so the decode fails when it reaches that page.
+ */
+async function damagedCopy(name, at) {
+  const bytes = new Uint8Array(await (await fetch(`/test-data/${name}.pico`)).arrayBuffer());
+  const pages = [];
+  for (let i = 0; i + 4 <= bytes.length; i++) {
+    if (bytes[i] === 0x4f && bytes[i + 1] === 0x67 && bytes[i + 2] === 0x67 && bytes[i + 3] === 0x53) pages.push(i);
+  }
+  const page = pages[Math.floor(pages.length * at)];
+  const copy = bytes.slice();
+  copy[page + 27 + copy[page + 26] + 5] ^= 0x5a;
+  return { bytes, copy, pages: pages.length, page: Math.floor(pages.length * at) };
+}
+
+/**
+ * A damaged page near the end of each file in `names`: helpers on and off must deliver the same samples (the
+ * prefix of the undamaged file's decode, bit for bit) and fail with the same error.
+ */
+window.picotoneHqDamaged = async (names, at) => {
+  const want = defaultHelpers();
+  const on = await makeGpu(null);
+  const off = await makeGpu({ cx2: 0, render: 0 });
+  try {
+    await on.loadModel("dac44");
+    await off.loadModel("dac44");
+    await untilBuild(on, helpersUp({ cx2: want, render: want }));
+    const rows = [];
+    for (const name of names) {
+      const { bytes, copy, pages, page } = await damagedCopy(name, at);
+      const whole = await off.decode(bytes);
+      const a = await decodeKeeping(on, copy);
+      const b = await decodeKeeping(off, copy);
+      const n = a.channels[0]?.length ?? 0;
+      rows.push({
+        name,
+        pages,
+        page,
+        samplesOn: n,
+        samplesOff: b.channels[0]?.length ?? 0,
+        audioLength: whole.channels[0].length,
+        errorOn: a.error,
+        errorOff: b.error,
+        same: sameBits(a.channels, b.channels),
+        // Nothing before the error (the first window holds the page) counts as the undamaged prefix.
+        prefix: n === 0 || sameBits(a.channels, whole.channels, n),
+      });
+    }
+    return { build: on.build, rows };
+  } finally {
+    on.dispose();
+    off.dispose();
+  }
+};
+
+/**
+ * The helper test faults. `no-start`: a kind whose workers never answer init leaves create() as fast and
+ * decodes right away, and after the helpers' timeout that kind is off (the build says so) and decodes still
+ * equal those without helpers. `crash`: with `counts` helpers, two decodes run at once while the first worker
+ * of a kind crashes: one fails, the other equals the decode without helpers, the build shows the worker gone,
+ * and a later decode is right again.
+ */
+window.picotoneHqFaults = async (a, b) => {
+  const want = defaultHelpers();
+  const off = await makeGpu({ cx2: 0, render: 0 });
+  await off.loadModel("dac44");
+  const fetchBytes = async (n) => new Uint8Array(await (await fetch(`/test-data/${n}.pico`)).arrayBuffer());
+  const bytesA = await fetchBytes(a);
+  const bytesB = await fetchBytes(b);
+  const refA = await off.decode(bytesA);
+  const refB = await off.decode(bytesB);
+  const out = { want, noStart: [], crash: [], counts: null };
+  try {
+    // A bad count turns only its own kind off.
+    {
+      const d = await makeGpu({ cx2: 1.5, render: 1 });
+      try {
+        await d.loadModel("dac44");
+        await untilBuild(d, helpersUp({ cx2: 0, render: 1 }));
+        out.counts = { build: d.build, same: sameBits((await d.decode(bytesA)).channels, refA.channels) };
+      } finally {
+        d.dispose();
+      }
+    }
+    for (const helper of ["cx2", "render"]) {
+      const t0 = performance.now();
+      const d = await makeGpu(null, { kind: "helper-no-start", helper });
+      const readyMs = performance.now() - t0;
+      try {
+        await d.loadModel("dac44");
+        const early = await d.decode(bytesA);
+        const other = helper === "cx2" ? "render" : "cx2";
+        await untilBuild(d, (x) => x.reason.includes(`the ${helper} workers did not start`) && x.hqWorkers[other] === want);
+        // From create(): the helpers' start timeout.
+        const offAfterMs = performance.now() - t0;
+        const late = await d.decode(bytesA);
+        out.noStart.push({
+          helper,
+          readyMs,
+          offAfterMs,
+          build: d.build,
+          earlySame: sameBits(early.channels, refA.channels),
+          lateSame: sameBits(late.channels, refA.channels),
+        });
+      } finally {
+        d.dispose();
+      }
+    }
+    for (const helper of ["cx2", "render"]) {
+      for (const n of [want, 1]) {
+        if (n < 1) continue;
+        const counts = { cx2: n, render: n };
+        const d = await makeGpu(counts, { kind: "helper-crash", helper, after: 3 });
+        try {
+          await d.loadModel("dac44");
+          await untilBuild(d, helpersUp(counts));
+          const [ra, rb] = await Promise.allSettled([d.decode(bytesA), d.decode(bytesB)]);
+          const results = [
+            { name: a, r: ra, ref: refA },
+            { name: b, r: rb, ref: refB },
+          ].map(({ name, r, ref }) => ({
+            name,
+            ok: r.status === "fulfilled",
+            error: r.status === "rejected" ? String(r.reason?.message ?? r.reason) : null,
+            same: r.status === "fulfilled" ? sameBits(r.value.channels, ref.channels) : null,
+          }));
+          const left = { ...counts, [helper]: n - 1 };
+          await untilBuild(d, helpersUp(left), 3000);
+          const after = await d.decode(bytesA);
+          out.crash.push({
+            helper,
+            counts,
+            results,
+            build: d.build,
+            afterSame: sameBits(after.channels, refA.channels),
+          });
+        } finally {
+          d.dispose();
+        }
+      }
+    }
+    // A cx2 worker that crashes while the tables load: the others go on without it.
+    {
+      const counts = { cx2: 2, render: 1 };
+      const d = await makeGpu(counts, { kind: "helper-crash", helper: "cx2", after: -1 });
+      try {
+        await d.loadModel("dac44");
+        await untilBuild(d, helpersUp({ cx2: 1, render: 1 }));
+        out.tablesCrash = { build: d.build, same: sameBits((await d.decode(bytesA)).channels, refA.channels) };
+      } finally {
+        d.dispose();
+      }
+    }
+    // A failed table load: cx2 waits (and runs here) until the next dac44 load, which tries again.
+    {
+      const d = await makeGpu(null, { kind: "helper-tables-fail", times: 1 });
+      try {
+        await d.loadModel("dac44");
+        await untilBuild(d, (x) => x.reason.includes("could not load the tables") && x.hqWorkers.render === want);
+        const failed = d.build;
+        const early = await d.decode(bytesA);
+        await d.loadModel("dac44");
+        await untilBuild(d, helpersUp({ cx2: want, render: want }));
+        const late = await d.decode(bytesA);
+        out.tablesFail = {
+          failed,
+          build: d.build,
+          earlySame: sameBits(early.channels, refA.channels),
+          lateSame: sameBits(late.channels, refA.channels),
+        };
+      } finally {
+        d.dispose();
+      }
+    }
+    return out;
+  } finally {
+    off.dispose();
+  }
+};
 window.picotoneReady = true;

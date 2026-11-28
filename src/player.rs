@@ -1269,6 +1269,71 @@ impl SplitPlayer {
         Ok(chunk)
     }
 
+    /// The samples of the newest planned window's synthesis that
+    /// [`SplitPlayer::supply_signals`] takes: `from..to` of its rendered
+    /// samples.
+    #[must_use]
+    pub fn last_cut(&self) -> Option<(usize, usize)> {
+        self.pending.back().map(|(plan, _)| {
+            (
+                (plan.range.start - plan.window.start) * HOP,
+                (plan.range.end - plan.window.start) * HOP,
+            )
+        })
+    }
+
+    /// As [`SplitPlayer::supply`] with the synthesis done elsewhere: per
+    /// coded channel, samples `from..to` ([`SplitPlayer::last_cut`] at plan
+    /// time) of `Synthesis::render_head_with` of the oldest window.
+    ///
+    /// # Errors
+    /// Fails when no window is waiting, the lengths do not fit, or the post
+    /// stage fails.
+    pub fn supply_signals(&mut self, signals: Vec<Vec<f32>>) -> Result<Option<Chunk>> {
+        let start = (self.clock)();
+        let (plan, flags) = self
+            .pending
+            .front()
+            .context("no window is waiting for the network's output")?;
+        let want = plan.range.len() * HOP;
+        ensure!(
+            signals.len() == flags.len() && signals.iter().all(|s| s.len() == want),
+            "signals do not fit the oldest window"
+        );
+        let (plan, _) = self
+            .pending
+            .pop_front()
+            .context("no window is waiting for the network's output")?;
+        let part = self.stream.supply(plan, signals)?;
+        let chunk = match part.audio {
+            Some((_, audio)) => self.post.push(&audio)?,
+            None => None,
+        };
+        self.post_ms += (self.clock)() - start;
+        Ok(chunk)
+    }
+
+    /// The pages a [`SplitPlayer::plan`] of `max_frames` would range-decode.
+    #[must_use]
+    pub fn pages_for(&self, max_frames: usize) -> std::ops::Range<usize> {
+        self.stream.pages_for(max_frames)
+    }
+
+    /// Pages in the file.
+    #[must_use]
+    pub const fn page_count(&self) -> usize {
+        self.stream.page_count()
+    }
+
+    /// Takes page `index`'s codes, range-decoded elsewhere, so that no plan
+    /// decodes it.
+    ///
+    /// # Errors
+    /// As [`HqStream::supply_page`].
+    pub fn supply_page(&mut self, index: usize, codes: &[u16]) -> Result<()> {
+        self.stream.supply_page(index, codes)
+    }
+
     /// The oldest planned window not yet supplied: its frames and, per coded
     /// channel, whether it has the post-filter.
     #[must_use]

@@ -1,6 +1,17 @@
 /** Parity harness run in headless Chrome by tools/test-parity.mjs: one `window.runCase` call per case. */
 
-import { type DecodeOptions, type GpuDecoder, type WeightDtype, checkWebGpu, decodeWav, loadDecoder, parseHeader } from '../index.js';
+import {
+  type DecodeOptions,
+  type GpuDecoder,
+  HqHelpers,
+  HqWebGpu,
+  type HqWorkerCounts,
+  type WeightDtype,
+  checkWebGpu,
+  decodeWav,
+  loadDecoder,
+  parseHeader,
+} from '../index.js';
 
 // The server (tools/serve.mjs) mounts wasm/www/models/ at /models/ and wasm/www/picotone/ at /picotone/.
 const MODELS_URL = '/models/';
@@ -355,6 +366,21 @@ async function hqChecks(
   return extra;
 }
 
+/** The HQ helper workers the HQ engine of this page uses (set by {@link useHqWorkers}). */
+let helpers: HqHelpers | null = null;
+
+/** Starts the HQ helper workers (unset counts default, as in the GPU worker) for the HQ decodes from now on. */
+async function useHqWorkers(counts: HqWorkerCounts | null): Promise<{ cx2: number; render: number; summary: string }> {
+  helpers?.destroy();
+  helpers = new HqHelpers(counts ?? undefined, new URL('/picotone/', location.href).href);
+  helpers.launch();
+  helpers.useTables(new URL(MODELS_URL, location.href).href, null);
+  // The parity runs measure with the helpers up, so this waits (the GPU worker does not).
+  await helpers.settled();
+  for (const model of models.values()) if (model instanceof HqWebGpu) model.helpers = helpers;
+  return { ...helpers.counts, summary: helpers.summary };
+}
+
 /** Runs one case for each of `dtypes`; the runner calls it once per case and dtype. */
 async function runCase(c: ParityCase, dtypes: readonly WeightDtype[]): Promise<CaseReport> {
   const report: CaseReport = { loads: [], results: [] };
@@ -372,6 +398,7 @@ async function runCase(c: ParityCase, dtypes: readonly WeightDtype[]): Promise<C
     if (!model) {
       const t0 = performance.now();
       model = await loadDecoder({ model: header.model, modelsUrl: MODELS_URL, wasmUrl: WASM_URL, dtype });
+      if (model instanceof HqWebGpu) model.helpers = helpers;
       const g = model.gpuBytes;
       const load = { model: header.model, dtype, ms: performance.now() - t0, gpuMB: (g.weights + g.activations) / 1e6 };
       report.loads.push(load);
@@ -456,8 +483,10 @@ declare global {
     adapterInfo?: () => Promise<AdapterReport>;
     runCase?: (c: ParityCase, dtypes: readonly WeightDtype[]) => Promise<CaseReport>;
     runProfile?: (pico: string) => Promise<[string, number][]>;
+    useHqWorkers?: (counts: HqWorkerCounts | null) => Promise<{ cx2: number; render: number; summary: string }>;
   }
 }
+window.useHqWorkers = useHqWorkers;
 window.adapterInfo = adapterInfo;
 window.runCase = runCase;
 window.runProfile = profile;

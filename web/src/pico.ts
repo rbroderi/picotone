@@ -112,6 +112,9 @@ export interface WasmHqWindow {
   /** First frame, counted from the file's first frame. */
   readonly start: number;
   readonly frames: number;
+  /** The rendered samples `pushSignals` takes: `cutFrom..cutTo`. */
+  readonly cutFrom: number;
+  readonly cutTo: number;
   /** Coded channels. */
   readonly channels: number;
   /** Codebooks per frame, per coded channel. */
@@ -152,6 +155,20 @@ export interface WasmHqSplitStream {
   /** `head`: `[channel][frame][2050]`; `gains`: `[frame][1025]` per channel with the post-filter. */
   push(head: Float32Array, gains: Float32Array): WasmChunk | undefined;
   finish(): WasmChunk | undefined;
+  /** The pages `next(maxFrames)` would range-decode, `[first, end)`. */
+  pagesFor(maxFrames: number): Uint32Array;
+  readonly pageCount: number;
+  /** Page `index`'s codes, range-decoded elsewhere (`HqPages.decode`). */
+  supplyPage(index: number, codes: Uint16Array): void;
+  /** As `push`, with the synthesis done elsewhere: each coded channel's cut samples, one after another. */
+  pushSignals(signals: Float32Array): WasmChunk | undefined;
+  free(): void;
+}
+
+/** One coded channel's synthesis of a window (what the render workers run). */
+export interface WasmHqRender {
+  /** Samples `from..to`: `head` is `[frame][2050]`, `gains` `[frame][1025]` when the channel has the post-filter. */
+  render(head: Float32Array, gains: Float32Array | undefined, from: number, to: number): Float32Array;
   free(): void;
 }
 
@@ -168,6 +185,7 @@ export interface WasmPkg {
     startSample: number,
     raw: boolean,
   ) => WasmHqSplitStream;
+  HqRender: new () => WasmHqRender;
 }
 
 interface TableManifest {

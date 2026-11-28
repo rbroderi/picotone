@@ -60,6 +60,37 @@ overlap-add. See [`../web/README.md`](../web/README.md) for the split, the accur
 f32 only. `chunkSegments` and `firstChunkSegments` count HQ pages on the GPU backend and have no effect on GPU
 EnCodec, which reports progress in seconds.
 
+
+HQ on the GPU backend also uses helper workers: `cx2-worker.js` range-decodes the file's pages ahead of the GPU
+worker, and `render-worker.js` runs each window's synthesis (inverse FFT, overlap-add) per coded channel. Each
+runs its own `pkg-st/`, and the output is the same bit for bit with any counts. `create({ hqWorkers: { cx2,
+render } })` sets the counts; each defaults to `min(2, max(0, navigator.hardwareConcurrency - 2))`, 0 runs that
+stage in the GPU worker itself, and a count that is not a whole number of 0 or more turns only that kind off.
+
+- **Startup.** `create` does not wait for them: the GPU worker answers init, then starts them in the background
+  (its children, so they end with it). The cx2 workers load the dac44 tables, checked against
+  `cx2-tables.json`'s hashes, while `loadModel("dac44")` loads the weights. A decode uses the kinds that are
+  ready when it starts and runs the others in the GPU worker for its whole length. On a 16-thread desktop,
+  `create` takes the same time with and without them (73–89 ms against 79–89 ms in the test). The render
+  workers are up about 130 ms after `create` and the cx2 workers about 240 ms after, so a decode started right
+  after `loadModel` already uses both. Its first chunk (cold) comes after 155–164 ms, against 148–151 ms
+  without helpers.
+- **Build.** `build.hqWorkers` counts the helpers in use (0 and 0 until they are up) and `build.reason` says
+  what is still starting and why fewer than asked run. The GPU worker sends each change, and `decoder.build`
+  follows it. A kind that cannot start within 5 s stays off. A cx2 worker that
+  crashes or times out while the tables load is stopped, and the others go on. When none loads them, cx2
+  runs in the GPU worker until the next `loadModel("dac44")`, which tries again.
+- **Damage.** A page a cx2 worker cannot decode goes back to the GPU worker, which decodes it when the decode
+  gets there, so the audio before it and the error are those of a decode without helpers. On any planning
+  error, every window planned before it is delivered first, with or without helpers.
+- **Crashes.** A helper that crashes is terminated. Only the decode it was working for fails (with `a cx2
+  worker failed (...)` or `a render worker failed (...)`). The other decodes go on: their pages and renders
+  move to the workers left, or to the GPU worker once none is left. Later decodes use what is left.
+- **Speed and memory.** With the default two of each on a 16-thread desktop, HQ stereo decodes 28–36% faster
+  than with none (alternating, 4 runs: q9 42.5× to 54.3×, q5 46.6× to 63.4×), and the first chunk at q9 comes
+  about 14 ms sooner. Seeks and EnCodec are unchanged. Each cx2 worker uses 18.9 MiB of WebAssembly memory (it
+  holds the dac44 table), and each render worker 24–29 MiB. `stats.helperMemoryBytes` reports it per decode.
+
 An aborted decode (`signal`, or `dispose()`) rejects at once, with a `PicotoneError` of code `cancelled` (or
 `disposed`), for every backend.
 
@@ -100,6 +131,7 @@ www/picotone/pico-header.js        the .pico header reader (no worker needed)
 www/picotone/protocol.js (.d.ts)   message types
 www/picotone/worker.js             the dedicated decoder worker (backend 'wasm')
 www/picotone/gpu-worker.js         the module worker of backend 'webgpu' (built by web/tools/build.mjs)
+www/picotone/cx2-worker.js, render-worker.js   its HQ helper workers (built by web/tools/build.mjs)
 www/picotone/cache.js              the Cache Storage helper both workers share
 www/picotone/pkg-st/               single-threaded wasm-bindgen output
 www/picotone/pkg-st-fma/           the same with relaxed SIMD
@@ -148,7 +180,14 @@ loop-seam measurement. `node test/run.mjs --variant webgpu` runs the GPU backend
 (build it first with `node ../web/tools/build.mjs`) with the HQ and EnCodec cases, seeks, cancels and decodes
 that overlap in time, at SNR >= 96 dB; `--variant auto` tests `'auto'` with injected faults (no adapter, device
 loss mid-decode, two decodes, a cancel during the switch, loss after the last chunk, a seek, a `.picol` layer,
-a loop). The default run does not touch the GPU. Env: `PICOTONE_EXE`, `PICOTONE_TEST_DIR`, `PICOTONE_TEST_THREADS` (threaded pool size),
+a loop). `--variant webgpu` also decodes every HQ file, whole and from five starts, with the default helpers
+and with none, and requires the outputs to be byte-identical. It also checks the helpers' startup (`create`
+as fast with them as without), a damaged page at 90% of four files (the same samples and error either way, the
+samples equal to the undamaged file's), a bad count, and the test faults `helper-no-start` and `helper-crash`
+(the `fault` option; two decodes at once, one or two workers per kind). `node test/bench.mjs --variants
+a=gpu-worker.js,b=gpu-worker.js:0:0` (a label, a worker script, optional `hqWorkers` counts) runs an alternating
+A/B of GPU worker variants and prints speed, first chunk, first chunk after a seek and helper memory. The
+default run does not touch the GPU. Env: `PICOTONE_EXE`, `PICOTONE_TEST_DIR`, `PICOTONE_TEST_THREADS` (threaded pool size),
 `PICOTONE_LISTEN_DIR` (adds two 120 s music clips). `cargo test --release` (with
 `CARGO_TARGET_DIR=target/native`) checks natively that the chunked stream, every seek and the codes-only paths
 are bit-identical to a whole-file decode.
@@ -162,8 +201,9 @@ Measured on a 16-thread desktop in Chrome:
   with relaxed SIMD and 5.1× without; first audio after 0.2–0.3 s.
 - **WebGPU backend**, on an AMD Radeon 780M iGPU in headless Chrome on Windows, f32 (the default dtype; speed
   varies by about 20% between runs): EnCodec 48 kHz stereo, 75 s, 32–41× real time, first chunk 83–89 ms, first
-  chunk after a seek to 37% 124–149 ms; HQ stereo 30 s at q5 and q9 33–45×, first chunk 63–78 ms, after a seek
-  82–100 ms at q9 and up to about 330 ms at q5; HQ and EnCodec at >= 96 dB (HQ 114.3–117.7 dB, EnCodec
+  chunk after a seek to 37% 124–149 ms; HQ stereo 30 s at q5 and q9 with the default helpers 41–63×, first chunk 44–73 ms, after a seek 72–99 ms at q9
+  and up to about 230 ms at q5 (with `hqWorkers: { cx2: 0, render: 0 }`: 33–48×, first chunk 62–81 ms, after a
+  seek 81–100 ms at q9 and up to about 330 ms at q5); HQ and EnCodec at >= 96 dB (HQ 114.3–117.7 dB, EnCodec
   118.8–126.4 dB; EnCodec f16 58.6–68.7 dB); decodes that overlap in time agree at >= 116.9 dB. The cancel test (20 runs) sees no chunk
   posted after the worker has handled the cancel.
 
@@ -212,7 +252,8 @@ is secure, and left to the HTTP cache otherwise.
 For other decoders (the WebGPU one), the module also exports `readCodes(bytes, tables)` and
 `CodePages(bytes, tables, startSample)` (one Ogg page at a time, from a seek's first page): the cx2 decode without
 the network. The WebGPU decoder also uses the split-player exports `HqNet` and `HqSplitStream`, where the
-library plans windows of frames and the GPU runs the network.
+library plans windows of frames and the GPU runs the network, and its helpers use `HqPages` (one page's codes,
+for `HqSplitStream.supplyPage`) and `HqRender` (one channel's synthesis, for `HqSplitStream.pushSignals`).
 
 ### EnCodec streaming and overlap-add
 

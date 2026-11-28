@@ -875,6 +875,7 @@ impl HqNet {
 pub struct HqWindow {
     start: usize,
     frames: usize,
+    cut: (usize, usize),
     codebooks: Vec<u32>,
     post_filter: Vec<u8>,
     input: Vec<f32>,
@@ -886,6 +887,20 @@ pub struct HqWindow {
     reason = "wasm_bindgen cannot export const fns"
 )]
 impl HqWindow {
+    /// First rendered sample `pushSignals` takes for this window.
+    #[wasm_bindgen(getter, js_name = cutFrom)]
+    #[must_use]
+    pub fn cut_from(&self) -> usize {
+        self.cut.0
+    }
+
+    /// End of the rendered samples `pushSignals` takes for this window.
+    #[wasm_bindgen(getter, js_name = cutTo)]
+    #[must_use]
+    pub fn cut_to(&self) -> usize {
+        self.cut.1
+    }
+
     /// The window's first frame, counted from the file's first frame (the
     /// codes it uses are those of frames `start..start + frames`).
     #[wasm_bindgen(getter)]
@@ -974,9 +989,11 @@ impl HqSplitStream {
             post_filter.push(u8::from(channel.post_filter));
             input.extend_from_slice(&channel.input);
         }
+        let cut = self.player.last_cut().unwrap_or((0, 0));
         Ok(Some(HqWindow {
             start: window.start,
             frames: window.frames,
+            cut,
             codebooks,
             post_filter,
             input,
@@ -1156,6 +1173,64 @@ impl HqSplitStream {
         self.next_window(max_frames).map_err(|e| to_js(&e))
     }
 
+    /// The pages `next(maxFrames)` would range-decode, `[first, end)`; pages
+    /// given with `supplyPage` are not decoded again.
+    #[wasm_bindgen(js_name = pagesFor)]
+    #[must_use]
+    pub fn pages_for(&self, max_frames: usize) -> Vec<u32> {
+        let r = self.player.pages_for(max_frames);
+        vec![
+            u32::try_from(r.start).unwrap_or(u32::MAX),
+            u32::try_from(r.end).unwrap_or(u32::MAX),
+        ]
+    }
+
+    /// Pages in the file.
+    #[wasm_bindgen(getter, js_name = pageCount)]
+    #[must_use]
+    pub fn page_count(&self) -> usize {
+        self.player.page_count()
+    }
+
+    /// Takes page `index`'s codes as [`HqPages::decode`] returns them.
+    ///
+    /// # Errors
+    /// Fails when the page was already used or the length does not fit.
+    #[wasm_bindgen(js_name = supplyPage)]
+    pub fn supply_page(&mut self, index: usize, codes: &[u16]) -> Result<(), JsError> {
+        self.player.supply_page(index, codes).map_err(|e| to_js(&e))
+    }
+
+    /// As `push`, with the synthesis done elsewhere (`HqRender`): each coded
+    /// channel's samples `cutFrom..cutTo` of the oldest window, one after
+    /// another.
+    ///
+    /// # Errors
+    /// Fails when no window is waiting or the length does not fit.
+    #[wasm_bindgen(js_name = pushSignals)]
+    pub fn push_signals(&mut self, signals: &[f32]) -> Result<Option<Chunk>, JsError> {
+        let mut run = || -> Result<Option<Chunk>> {
+            let (_, flags) = self
+                .player
+                .waiting_window()
+                .context("no window is waiting for the network's output")?;
+            let n = flags.len().max(1);
+            ensure!(
+                signals.len().is_multiple_of(n),
+                "{} samples for {n} channels",
+                signals.len()
+            );
+            let per = signals.len() / n;
+            let split = signals
+                .chunks_exact(per.max(1))
+                .map(<[f32]>::to_vec)
+                .collect();
+            let chunk = self.player.supply_signals(split)?;
+            Ok(chunk.map(|chunk| planar_chunk(chunk.offset, &chunk.audio)))
+        };
+        run().map_err(|e| to_js(&e))
+    }
+
     /// Takes the network's output for the oldest window: `head` is
     /// `[channel][frame][2050]` (the head's raw output) and `gains` is
     /// `[frame][1025]` (the post-filter's raw output) for each channel whose
@@ -1179,6 +1254,122 @@ impl HqSplitStream {
             .finish()
             .map(|chunk| chunk.map(|chunk| planar_chunk(chunk.offset, &chunk.audio)))
             .map_err(|e| to_js(&e))
+    }
+}
+
+/// An HQ file's pages, range-decoded one at a time in any order (for a
+/// worker that decodes pages for an [`HqSplitStream`] elsewhere).
+#[wasm_bindgen]
+#[derive(Debug)]
+pub struct HqPages {
+    stream: DacStream,
+    table: &'static picotone::cx2::hq::HqModel,
+}
+
+#[wasm_bindgen]
+impl HqPages {
+    /// Parses `pico_bytes` (with its layer, if any) for the tables.
+    ///
+    /// # Errors
+    /// Fails when the file is malformed, the layer is not the file's or the
+    /// table is not loaded.
+    #[wasm_bindgen(constructor)]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "wasm_bindgen passes an optional buffer by value"
+    )]
+    pub fn new(
+        pico_bytes: &[u8],
+        layer: Option<Box<[u8]>>,
+        tables: &Tables,
+    ) -> Result<Self, JsError> {
+        let open = || -> Result<Self> {
+            let mut stream = DacStream::parse(pico_bytes)?;
+            if let Some(layer) = layer.as_deref() {
+                stream.attach_layer(layer)?;
+            }
+            let table = tables.inner.for_hq_stream(&stream.info)?;
+            Ok(Self { stream, table })
+        };
+        open().map_err(|e| to_js(&e))
+    }
+
+    /// Pages in the file.
+    #[wasm_bindgen(getter, js_name = pageCount)]
+    #[must_use]
+    #[expect(
+        clippy::missing_const_for_fn,
+        reason = "wasm_bindgen cannot export const fns"
+    )]
+    pub fn page_count(&self) -> usize {
+        self.stream.spans.len()
+    }
+
+    /// Page `index`'s codes: each coded channel's `[frame][codebook]`, one
+    /// after another.
+    ///
+    /// # Errors
+    /// Fails when the page is damaged, missing or out of range.
+    pub fn decode(&self, index: usize) -> Result<Vec<u16>, JsError> {
+        self.stream
+            .decode_page(self.table, index)
+            .map(|page| page.concat())
+            .map_err(|e| to_js(&e))
+    }
+}
+
+/// The HQ synthesis (spectrum, inverse FFT, window, overlap-add) on its
+/// own, for a worker that renders a window's coded channels.
+#[wasm_bindgen]
+#[derive(Debug)]
+pub struct HqRender {
+    synthesis: vocos::Synthesis,
+    scratch: vocos::RenderScratch,
+}
+
+#[wasm_bindgen]
+impl HqRender {
+    /// A synthesis of the HQ decoder's size.
+    ///
+    /// # Errors
+    /// Fails when the FFT cannot be planned.
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Result<Self, JsError> {
+        Ok(Self {
+            synthesis: vocos::Synthesis::new(4 * dac::HOP).map_err(|e| to_js(&e))?,
+            scratch: vocos::RenderScratch::new(),
+        })
+    }
+
+    /// One coded channel's samples `from..to` of a window: `head` is the
+    /// head's raw output `[frame][2050]`, `gains` the post-filter's raw
+    /// gains `[frame][1025]` when the channel has it.
+    ///
+    /// # Errors
+    /// Fails when the lengths do not fit.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "wasm_bindgen passes an optional buffer by value"
+    )]
+    pub fn render(
+        &mut self,
+        head: &[f32],
+        gains: Option<Box<[f32]>>,
+        from: usize,
+        to: usize,
+    ) -> Result<Vec<f32>, JsError> {
+        let mut run = || -> Result<Vec<f32>> {
+            let samples =
+                self.synthesis
+                    .render_head_with(head, gains.as_deref(), &mut self.scratch)?;
+            ensure!(
+                from <= to && to <= samples.len(),
+                "cut {from}..{to} of {} samples",
+                samples.len()
+            );
+            Ok(samples[from..to].to_vec())
+        };
+        run().map_err(|e| to_js(&e))
     }
 }
 
@@ -1680,13 +1871,18 @@ mod tests {
 
     /// `bytes` through `HqSplitStream` from `start`, the network being the
     /// library's own `head_outputs` per channel; the interleaved samples.
+    /// With `helpers`, the pages come from `HqPages` (`supplyPage`) and the
+    /// synthesis from `HqRender` (`pushSignals`), as in the helper workers.
     fn split_decode(
         vocos: &VocosDecoder,
         net: &HqNet,
         (bytes, tables): (&[u8], &Tables),
-        (start, max_frames): (usize, usize),
+        (start, max_frames, helpers): (usize, usize, bool),
         flags: &[bool],
     ) -> Result<Vec<f32>> {
+        let js = |_: JsError| anyhow::anyhow!("a wasm call failed");
+        let pages = HqPages::new(bytes, None, tables).map_err(js)?;
+        let mut render = HqRender::new().map_err(js)?;
         let all = DacStream::parse(bytes)?.decode_all(&HqModel::from_table(&std::fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../models/cx2_dac44.ecxm"),
         )?)?)?;
@@ -1703,11 +1899,25 @@ mod tests {
             }
         };
         let mut first = true;
-        while let Some(window) = stream.next_window(if first {
-            stream.player.first_frames()
-        } else {
-            max_frames
-        })? {
+        loop {
+            let frames = if first {
+                stream.player.first_frames()
+            } else {
+                max_frames
+            };
+            if helpers {
+                let range = stream.pages_for(frames);
+                assert!(range[1] as usize <= stream.page_count());
+                for index in range[0]..range[1] {
+                    let index = usize::try_from(index)?;
+                    stream
+                        .supply_page(index, &pages.decode(index).map_err(js)?)
+                        .map_err(js)?;
+                }
+            }
+            let Some(window) = stream.next_window(frames)? else {
+                break;
+            };
             let want: Vec<u8> = flags.iter().map(|&f| u8::from(f)).collect();
             assert_eq!(window.post_filter, want);
             let (mut head, mut gains) = (Vec::new(), Vec::new());
@@ -1715,10 +1925,20 @@ mod tests {
                 let n = usize::try_from(window.codebooks[c])?;
                 let codes = &channel[window.start * n..(window.start + window.frames) * n];
                 let (h, g) = vocos.head_outputs(codes, n)?;
-                head.extend(h);
-                gains.extend(g.unwrap_or_default());
+                if helpers {
+                    let (from, to) = (window.cut_from(), window.cut_to());
+                    let g = g.map(Vec::into_boxed_slice);
+                    head.extend(render.render(&h, g, from, to).map_err(js)?);
+                } else {
+                    head.extend(h);
+                    gains.extend(g.unwrap_or_default());
+                }
             }
-            let chunk = stream.push_output(&head, &gains)?;
+            let chunk = if helpers {
+                stream.push_signals(&head).map_err(js)?
+            } else {
+                stream.push_output(&head, &gains)?
+            };
             // A start at the file's last sample waits for `finish`.
             assert!(
                 !first || start + 1 == stream.audio_length() || chunk.is_some(),
@@ -1737,8 +1957,9 @@ mod tests {
 
     /// Files whose channels differ in post-filter (mid/side 9+4) or in
     /// gains (left/right 3+5, which also runs the declicker and so its
-    /// pre-roll on seeks) through `HqSplitStream`: equal to `Player` bit for
-    /// bit, so a swap of the gains channels fails.
+    /// pre-roll on seeks) through `HqSplitStream`, with and without the
+    /// helpers' `HqPages` and `HqRender`: equal to `Player` bit for bit, so a
+    /// swap of the gains channels fails.
     #[test]
     fn hq_split_stream_with_post_filter_and_declicker_equals_the_player() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -1792,15 +2013,20 @@ mod tests {
                 while let Some(chunk) = player.decode_units(1)? {
                     want.extend_from_slice(chunk.audio.data());
                 }
-                for max_frames in [80, 41] {
-                    let got =
-                        split_decode(vocos, &net, (&bytes, &tables), (start, max_frames), &flags)?;
+                for (max_frames, helpers) in [(80, false), (41, false), (80, true), (41, true)] {
+                    let got = split_decode(
+                        vocos,
+                        &net,
+                        (&bytes, &tables),
+                        (start, max_frames, helpers),
+                        &flags,
+                    )?;
                     assert_eq!(got.len(), want.len(), "{counts:?} start {start}");
                     assert!(
                         got.iter()
                             .zip(&want)
                             .all(|(a, b)| a.to_bits() == b.to_bits()),
-                        "{counts:?} start {start} max_frames {max_frames}"
+                        "{counts:?} start {start} max_frames {max_frames} helpers {helpers}"
                     );
                 }
             }
