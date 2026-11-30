@@ -1,0 +1,35 @@
+[build-system]
+requires = ["maturin>=1.16.0,<2"]
+build-backend = "maturin"
+
+[project]
+name = "picotone"
+description = "Python bindings for picotone: encode float PCM to .pico files and read their headers"
+requires-python = ">=3.11"
+license = "GPL-3.0-or-later"
+dynamic = ["version"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Multimedia :: Sound/Audio :: Conversion",
+]
+dependencies = [
+    "numpy>=2.4.6",
+]
+
+[tool.maturin]
+# The Rust extension is `picotone._picotone`; `picotone/` holds the Python side.
+module-name = "picotone._picotone"
+python-source = "."
+features = ["pyo3/extension-module"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+timeout = 120
+
+[dependency-groups]
+dev = [
+    "maturin>=1.16.0",
+    "pytest>=9.2.0",
+    "pytest-timeout>=2.4.0",
+]

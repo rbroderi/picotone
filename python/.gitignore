@@ -1,0 +1,3 @@
+# The extension an editable install (`uv sync`) builds in place
+picotone/_picotone*.pyd
+picotone/_picotone*.so

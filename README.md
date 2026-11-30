@@ -226,6 +226,31 @@ the streaming player (`pt_open`, `pt_decode`) and the encoder (`pt_encoder_new`,
 line's. The foobar2000 component and the FFmpeg wrapper link it. `cargo test --release --manifest-path
 ffi\Cargo.toml` checks the encoder against the command line (build the command line first).
 
+## From Python
+
+`python/` (picotone-py, built with [maturin](https://www.maturin.rs/)) is the `picotone` Python package: one abi3
+wheel for Python 3.11 and later.
+
+```python
+import picotone
+
+models = picotone.Models.load()      # weights_dir=None, tables_dir=None: found as the command line finds them
+picotone.encode(models, pcm, 44100, "song.pico", loop=True, tags={"TITLE": "Song"})  # pcm: frames x channels
+picotone.info("song.pico")           # {"codec", "rate", "channels", "samples", "duration", "loop", "tags", ...}
+```
+
+- `Models.load` checks that every weights and tables file is there (and is not an unpulled Git LFS pointer), and
+  raises `picotone.PicotoneError` naming the missing file. One `Models` per pair of folders is cached for the
+  process; the networks load on the first encode that needs them.
+- `encode` takes `picotone encode`'s `preset`, `fast`, `loop` and tags, converts the PCM to float32, and releases
+  the GIL while it codes. `info` reads the headers, as `picotone info` does.
+- The default folders are `$PICOTONE_WEIGHTS` and `$PICOTONE_TABLES`, then the `weights/` and `models/` of the
+  checkout the package was built from, so `git lfs pull` there first.
+
+From another uv project: `picotone = { git = "https://github.com/rbroderi/picotone", subdirectory = "python" }`
+under `[tool.uv.sources]` (installing builds the Rust, so it needs cargo). In `python/`: `uv sync`, then
+`uv run pytest --timeout 120`; `uv run maturin build --release` makes the wheel in `python/target/wheels/`.
+
 ## As a library
 
 ```toml
