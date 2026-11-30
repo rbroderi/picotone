@@ -9,6 +9,7 @@ compatible with GPL-3.0.
 | Part | Licence |
 |---|---|
 | The library, the `picotone` command, the cx2 coder and tables, the browser decoders (`wasm/`, `web/`), the Python tooling (`tools/`, `train/`) | [GPL-3.0-or-later](LICENSE) |
+| The Python bindings (`python/`: the `picotone` wheel, with picotone's library inside; it bundles PyO3 and rust-numpy, MIT OR Apache-2.0, and needs NumPy, BSD-3-Clause, at run time; the wheel holds no weights) | [GPL-3.0-or-later](LICENSE) |
 | The C library (`ffi/`) and the foobar2000 component (`foobar/`), and the DLL they build with picotone's library inside | [LGPL-3.0-or-later](foobar/COPYING.LESSER) (the LGPL adds permissions to the GPL) |
 | The FFmpeg demuxer and muxer (`ffmpeg/libavformat/libpicotone*`) | LGPL-2.1-or-later, like FFmpeg's. picotone itself is GPL-3.0-or-later, so an FFmpeg built with `--enable-libpicotone` needs `--enable-gpl --enable-version3`, and its programs are GPLv3 |
 | The model weights in `weights/` | their own notices: see the EnCodec and DAC sections below |

@@ -7,6 +7,9 @@ name = "picotone"
 description = "Python bindings for picotone: encode float PCM to .pico files and read their headers"
 requires-python = ">=3.11"
 license = "GPL-3.0-or-later"
+# Copies of the repository's files (globs may not leave this folder); a cargo
+# test checks that they match.
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 dynamic = ["version"]
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -21,6 +24,8 @@ dependencies = [
 # The Rust extension is `picotone._picotone`; `picotone/` holds the Python side.
 module-name = "picotone._picotone"
 python-source = "."
+# Bytecode from test runs stays out of the wheel and the sdist.
+exclude = ["**/__pycache__/**", "**/*.pyc"]
 features = ["pyo3/extension-module"]
 
 [tool.pytest.ini_options]

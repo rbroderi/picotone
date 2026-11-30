@@ -1,8 +1,8 @@
 """Tests of the picotone Python bindings.
 
-They need the weights and tables (the project's ``weights/`` and ``models/``,
-or ``$PICOTONE_WEIGHTS`` and ``$PICOTONE_TABLES``), with the Git LFS files
-pulled.
+The encode tests need the weights and tables (``$PICOTONE_WEIGHTS`` and
+``$PICOTONE_TABLES``, or the built-in checkout's ``weights/`` and ``models/``
+with the Git LFS files fetched); without them they are skipped.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 import picotone
+from picotone import _picotone
 
 
 def sine(seconds: float, rate: int, channels: int, freq: float = 440.0) -> np.ndarray:
@@ -26,7 +27,10 @@ def sine(seconds: float, rate: int, channels: int, freq: float = 440.0) -> np.nd
 
 @pytest.fixture(scope="module")
 def models() -> picotone.Models:
-    return picotone.Models.load()
+    try:
+        return picotone.Models.load()
+    except picotone.PicotoneError as e:
+        pytest.skip(f"no picotone weights: {e}")
 
 
 def test_module_api() -> None:
@@ -75,7 +79,7 @@ def test_loop_and_tags(models: picotone.Models, tmp_path: Path) -> None:
     meta = picotone.info(path)
     assert meta["loop"] is True
     assert meta["tags"] == tags
-    assert meta["channels"] in (1, 2)
+    assert meta["channels"] == 2
     assert meta["duration"] == pytest.approx(2.0, abs=0.01)
 
 
@@ -108,6 +112,93 @@ def test_lfs_pointer_weights(tmp_path: Path) -> None:
     (tmp_path / "dac44_stftenc.safetensors").write_text(pointer)
     with pytest.raises(picotone.PicotoneError, match="LFS pointer"):
         picotone.Models.load(tmp_path, tmp_path)
+
+
+def test_variables_and_hint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PICOTONE_WEIGHTS", str(tmp_path))
+    monkeypatch.setenv("PICOTONE_TABLES", str(tmp_path))
+    with pytest.raises(picotone.PicotoneError) as caught:
+        picotone.Models.load()
+    message = str(caught.value)
+    assert "dac44_stftenc.safetensors" in message
+    assert str(tmp_path.resolve()) in message or str(tmp_path) in message
+    assert "weights_dir" in message and "PICOTONE_WEIGHTS" in message
+
+
+def test_transposed_input(models: picotone.Models, tmp_path: Path) -> None:
+    pcm = sine(0.5, 44100, 2).T  # channels x frames: the wrong way round
+    with pytest.raises(picotone.PicotoneError, match=r"pcm\.T"):
+        picotone.encode(models, pcm, 44100, tmp_path / "t.pico")
+    with pytest.raises(picotone.PicotoneError, match=r"pcm\.T"):
+        _picotone.encode(models, np.ascontiguousarray(pcm), 44100, str(tmp_path / "u.pico"))
+    assert not any(tmp_path.iterdir())
+
+
+def test_more_channels_keep_two(models: picotone.Models, tmp_path: Path) -> None:
+    path = tmp_path / "three.pico"
+    picotone.encode(models, sine(1.0, 44100, 3), 44100, path)
+    assert picotone.info(path)["channels"] == 2
+
+
+def test_integer_pcm(models: picotone.Models, tmp_path: Path) -> None:
+    from picotone import _float_pcm
+
+    half = _float_pcm(np.array([[16384, -16384]], dtype=np.int16))
+    assert half.dtype == np.float32 and np.allclose(half, [[0.5, -0.5]])
+    big = _float_pcm(np.array([[1 << 30]], dtype=">i4"))
+    assert np.allclose(big, [[0.5]])
+    for dtype in (np.int8, np.uint8, np.int64, np.uint16, np.bool_, np.complex64):
+        with pytest.raises(picotone.PicotoneError, match="dtype"):
+            picotone.encode(models, np.zeros((100, 1), dtype), 44100, tmp_path / "x.pico")
+    path = tmp_path / "int.pico"
+    pcm = (sine(1.0, 44100, 1) * 32767).astype(np.int16)
+    picotone.encode(models, pcm, 44100, path)
+    assert picotone.info(path)["duration"] == pytest.approx(1.0, abs=0.01)
+
+
+def test_fortran_order(models: picotone.Models, tmp_path: Path) -> None:
+    pcm = np.asfortranarray(sine(1.0, 44100, 2))
+    assert not pcm.flags.c_contiguous
+    picotone.encode(models, pcm, 44100, tmp_path / "f.pico")
+    _picotone.encode(models, pcm, 44100, str(tmp_path / "g.pico"))
+    assert (tmp_path / "f.pico").read_bytes() == (tmp_path / "g.pico").read_bytes()
+    assert picotone.info(tmp_path / "g.pico")["channels"] == 2
+
+
+def test_failure_keeps_the_old_file(models: picotone.Models, tmp_path: Path) -> None:
+    path = tmp_path / "old.pico"
+    path.write_bytes(b"old")
+    bad = sine(0.5, 44100, 1)
+    bad[10, 0] = np.nan
+    with pytest.raises(picotone.PicotoneError, match="NaN"):
+        picotone.encode(models, bad, 44100, path)
+    assert path.read_bytes() == b"old"
+    # A folder in the way: the encode runs, the rename fails, nothing is left.
+    blocked = tmp_path / "blocked.pico"
+    blocked.mkdir()
+    with pytest.raises(picotone.PicotoneError, match="blocked.pico"):
+        picotone.encode(models, sine(0.5, 44100, 1), 44100, blocked)
+    assert blocked.is_dir()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["blocked.pico", "old.pico"]
+    # A good encode replaces the file.
+    picotone.encode(models, sine(0.5, 44100, 1), 44100, path)
+    assert picotone.info(path)["codec"] == "hq"
+
+
+def test_raw_api_errors(models: picotone.Models, tmp_path: Path) -> None:
+    pcm = sine(0.5, 44100, 1)
+    target = str(tmp_path / "r.pico")
+    for rate in (-44100, 0, 1 << 40):
+        with pytest.raises(picotone.PicotoneError, match="sample rate"):
+            _picotone.encode(models, pcm, rate, target)
+    with pytest.raises(picotone.PicotoneError, match="rate"):
+        picotone.encode(models, pcm, -1, target)
+    with pytest.raises(picotone.PicotoneError, match="rate"):
+        picotone.encode(models, pcm, 44100.5, target)
+    for wrong in (pcm.astype(np.float64), pcm[:, 0], [[0.0]]):
+        with pytest.raises(picotone.PicotoneError, match="float32"):
+            _picotone.encode(models, wrong, 44100, target)
+    assert not any(tmp_path.iterdir())
 
 
 def test_bad_options(models: picotone.Models, tmp_path: Path) -> None:
