@@ -250,6 +250,39 @@ the streaming player (`pt_open`, `pt_decode`) and the encoder (`pt_encoder_new`,
 line's. The foobar2000 component and the FFmpeg wrapper link it. `cargo test --release --manifest-path
 ffi\Cargo.toml` checks the encoder against the command line (build the command line first).
 
+## From Python
+
+`python/` (picotone-py, built with [maturin](https://www.maturin.rs/)) is the `picotone` Python package: one abi3
+wheel for Python 3.11 and later.
+
+```python
+import picotone
+
+models = picotone.Models.load("path/to/weights", "path/to/models")   # or set the variables below
+picotone.encode(models, pcm, 44100, "song.pico", loop=True, tags={"TITLE": "Song"})  # pcm: (frames, channels)
+picotone.info("song.pico")           # {"codec", "rate", "channels", "samples", "duration", "loop", "tags", ...}
+```
+
+- **Where the weights come from.** `Models.load(weights_dir, tables_dir)` takes the folders. Without them it reads
+  `$PICOTONE_WEIGHTS` and `$PICOTONE_TABLES`; without those, it falls back to the `weights/` and `models/` of the
+  checkout the package was built from, but only when the files there are real (not Git LFS pointers). Otherwise
+  it raises `picotone.PicotoneError` naming the missing file and these options. Point the variables at a picotone
+  checkout of your own with the LFS files fetched (`git lfs pull` there), not at uv's cache.
+- `Models.load` checks every weights and tables file. One `Models` per pair of folders is cached for the process;
+  the networks load on the first encode that needs them.
+- `encode` takes `picotone encode`'s `preset`, `fast`, `loop` and tags, and releases the GIL while it codes. `pcm`
+  is frames x channels (1-D is mono); float samples are used as they are (full scale 1.0), int16 and int32 are
+  scaled to full scale, and other dtypes are refused. More than 2 channels with fewer frames than channels is taken
+  as transposed and refused (pass `pcm.T`). The file is written under a temporary name and renamed into place, so
+  a failure leaves an existing file as it was. Bad values, encode failures and panics raise `PicotoneError`.
+- `info` reads the headers, as `picotone info` does.
+
+From another uv project: `picotone = { git = "https://github.com/rbroderi/picotone", subdirectory = "python" }`
+under `[tool.uv.sources]` (installing builds the Rust, so it needs cargo). uv skips Git LFS files by default, so
+the build's fallback folders hold only pointers: set `PICOTONE_WEIGHTS` and `PICOTONE_TABLES`, or add `lfs = true`
+to that source (or set `UV_GIT_LFS=1`) so uv fetches the weights with the checkout. In `python/`: `uv sync`, then
+`uv run pytest --timeout 120`; `uv run maturin build --release` makes the wheel in `python/target/wheels/`.
+
 ## As a library
 
 ```toml
