@@ -110,9 +110,11 @@ type Cache = Mutex<HashMap<(PathBuf, PathBuf), Py<Models>>>;
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 
-/// `path` made absolute where it exists, so two spellings share one entry.
-fn canonical(path: PathBuf) -> PathBuf {
-    std::fs::canonicalize(&path).unwrap_or(path)
+/// `path` made absolute where it exists, so two spellings share one entry,
+/// and without Windows' `\\?\` prefix where the path does not need it (so
+/// messages and `Models.weights_dir` show an ordinary path).
+fn canonical(path: &Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| dunce::simplified(path).to_path_buf())
 }
 
 /// What to do when the weights or tables are not usable.
@@ -140,7 +142,7 @@ fn folder(explicit: Option<&Path>, var: &str, name: &str) -> (PathBuf, bool) {
 fn data_folders(weights: Option<&Path>, tables: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
     let (weights, weights_fallback) = folder(weights, "PICOTONE_WEIGHTS", "weights");
     let (tables, tables_fallback) = folder(tables, "PICOTONE_TABLES", "models");
-    let (weights, tables) = (canonical(weights), canonical(tables));
+    let (weights, tables) = (canonical(&weights), canonical(&tables));
     if let Err(problem) = check_data(&weights, &tables) {
         let fallback = if weights_fallback || tables_fallback {
             "no folder was given and the built-in fallback is not usable: "
@@ -489,6 +491,19 @@ fn picotone_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_paths_have_no_verbatim_prefix() -> Result<()> {
+        let here = canonical(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+        ensure!(here.is_absolute() && here.ends_with("src"));
+        ensure!(
+            !here.to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            here.display()
+        );
+        ensure!(canonical(&here.join("..").join("src")) == here);
+        Ok(())
+    }
 
     #[test]
     fn the_wheel_licence_files_match_the_repository() -> Result<()> {

@@ -17,6 +17,8 @@ path = "src/lib.rs"
 
 [dependencies]
 anyhow = "1.0.104"
+# Canonical paths without Windows' `\\?\` prefix where it is not needed.
+dunce = "1.0.5"
 numpy = "0.30.0"
 picotone = { path = "..", default-features = false }
 # The stable ABI from Python 3.11: one wheel serves every later version.

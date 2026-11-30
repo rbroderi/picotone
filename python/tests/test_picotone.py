@@ -45,6 +45,8 @@ def test_models_are_cached(models: picotone.Models) -> None:
     assert again is models
     assert Path(models.weights_dir).is_dir()
     assert "Models(" in repr(models)
+    for shown in (models.weights_dir, models.tables_dir, repr(models)):
+        assert "\\\\?\\" not in shown and "\\?\\" not in shown
 
 
 def test_round_trip_hq(models: picotone.Models, tmp_path: Path) -> None:
@@ -120,6 +122,8 @@ def test_variables_and_hint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     with pytest.raises(picotone.PicotoneError) as caught:
         picotone.Models.load()
     message = str(caught.value)
+    assert "\\?\\" not in message
+    assert f"folder {tmp_path.resolve()};" in message
     assert "dac44_stftenc.safetensors" in message
     assert str(tmp_path.resolve()) in message or str(tmp_path) in message
     assert "weights_dir" in message and "PICOTONE_WEIGHTS" in message
